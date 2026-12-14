@@ -19,6 +19,7 @@ ESP-IDF includes FreeRTOS, so it does not need to be installed separately.
 | Directory | Description |
 |---|---|
 | `hello_world/` | ESP-IDF Hello World example, used to verify the environment |
+| `basic_task/` | Basic FreeRTOS example: two tasks (A every 1 s, B every 2 s) logging a counter |
 
 ## 1. Set Up the Development Environment
 
@@ -153,7 +154,33 @@ The example keeps running and prints periodically; this is expected.
 To exit the monitor press `Ctrl + ]`. This does not stop the application on the
 board; reset or power off the board to do that.
 
+### 4.1 Run `basic_task`
+
+`basic_task` creates two FreeRTOS tasks with `xTaskCreate`. Task A logs every
+1 second and Task B every 2 seconds.
+
+```bash
+cd basic_task
+idf.py set-target esp32p4
+idf.py -p /dev/ttyACM0 flash monitor
+```
+
+Expected output (counters keep increasing):
+
+```text
+I (...) FREERTOS_TEST: Starting FreeRTOS test
+I (...) FREERTOS_TEST: Both tasks have been created
+I (...) FREERTOS_TEST: Task A running. Counter: 1
+I (...) FREERTOS_TEST: Task B running. Counter: 1
+I (...) FREERTOS_TEST: Task A running. Counter: 2
+```
+
 ## Troubleshooting
+
+**Boot crash after flashing (`Guru Meditation Error` in ROM,
+`ets_run_flash_bootloader`)** – If flashing succeeds but the board panics in the
+ROM right after the reset, the chip is probably in a bad state after the USB
+reset. Unplug the USB cable, plug it back in, and run `idf.py monitor` again.
 
 **Permission denied** – Check `groups` / `id "$USER"` and confirm `dialout` is
 present in the current session (see section 3.3).
