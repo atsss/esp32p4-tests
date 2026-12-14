@@ -1,1 +1,169 @@
 # ESP32P4 Test Examples
+
+Test projects for the **ESP32-P4-Function-EV-Board**, built with **ESP-IDF v6.1.0** on **Ubuntu 24.04 LTS**.
+
+| Item | Configuration |
+|---|---|
+| Host OS | Ubuntu 24.04 LTS |
+| Target Board | ESP32-P4-Function-EV-Board |
+| ESP-IDF | v6.1.0 |
+| Target Architecture | RISC-V (dual-core) |
+| RTOS | FreeRTOS (included in ESP-IDF) |
+| Build System | CMake + Ninja |
+| ESP-IDF Installation Manager | EIM |
+
+ESP-IDF includes FreeRTOS, so it does not need to be installed separately.
+
+## Projects
+
+| Directory | Description |
+|---|---|
+| `hello_world/` | ESP-IDF Hello World example, used to verify the environment |
+
+## 1. Set Up the Development Environment
+
+### 1.1 Install Ubuntu packages
+
+```bash
+sudo apt update
+sudo apt install -y git curl wget usbutils udev
+```
+
+### 1.2 Install ESP-IDF Installation Manager (EIM)
+
+```bash
+echo "deb [trusted=yes] https://dl.espressif.com/dl/eim/apt/ stable main" \
+    | sudo tee /etc/apt/sources.list.d/espressif.list
+sudo apt update
+sudo apt install -y eim-cli
+eim --version
+```
+
+### 1.3 Install ESP-IDF v6.1 for ESP32-P4
+
+```bash
+eim install -i v6.1 -t esp32p4
+```
+
+Depending on the EIM version, you may need the interactive wizard instead
+(`eim wizard`). Select ESP-IDF version **v6.1** and target chip **ESP32-P4**.
+
+EIM installs to:
+
+| Component | Path |
+|---|---|
+| ESP-IDF | `~/.espressif/v6.1/esp-idf` |
+| ESP-IDF tools | `~/.espressif/tools` |
+| Python virtual environment | `~/.espressif/tools/python/v6.1/venv` |
+
+Verify:
+
+```bash
+eim list
+```
+
+The output should show `v6.1 (selected)`.
+
+### 1.4 Activate ESP-IDF
+
+```bash
+source ~/.espressif/tools/activate_idf_v6.1.sh
+```
+
+This sets `IDF_PATH`, adds the ESP-IDF tools to `PATH`, and activates the Python
+virtual environment. It applies **only to the current terminal session**; run it
+again in every new terminal. (Alternatively, use `eim shell v6.1`.)
+
+### 1.5 Verify the environment
+
+```bash
+idf.py --version                  # ESP-IDF v6.1.0
+which riscv32-esp-elf-gcc
+riscv32-esp-elf-gcc --version
+```
+
+## 2. Build
+
+```bash
+cd hello_world
+idf.py set-target esp32p4
+idf.py build
+```
+
+A successful build confirms that ESP-IDF, the build system, and the toolchain work together.
+
+## 3. Configure USB Serial Permissions
+
+### 3.1 Connect the board
+
+Connect the board to the host with a USB **data** cable. Use the USB port that
+provides the ESP32-P4 USB Serial/JTAG interface (the board has several USB-C
+connectors; check the board documentation if unsure).
+
+### 3.2 Identify the serial device
+
+```bash
+lsusb
+ls -l /dev/ttyACM* /dev/ttyUSB* 2>/dev/null
+```
+
+The board typically appears as `/dev/ttyACM0` or `/dev/ttyUSB0`.
+
+### 3.3 Add your user to the `dialout` group
+
+```bash
+sudo usermod -aG dialout "$USER"
+```
+
+Then **log out of the desktop session and log in again** (a new terminal alone
+may not be enough). Verify:
+
+```bash
+groups          # should include dialout
+id "$USER"
+```
+
+If `id` lists `dialout` but `groups` does not, the current login session has not
+picked up the change yet. Log out completely, or reboot.
+
+## 4. Flash and Monitor
+
+With ESP-IDF activated (section 1.4) and the project built (section 2):
+
+```bash
+cd hello_world
+idf.py -p /dev/ttyACM0 flash monitor
+```
+
+Replace `/dev/ttyACM0` with the device found in section 3.2.
+
+- `flash` writes the built application to the ESP32-P4.
+- `monitor` opens the serial monitor.
+
+Expected Hello World output:
+
+```text
+Hello world!
+
+This is esp32p4 chip with 2 CPU core(s)
+```
+
+The example keeps running and prints periodically; this is expected.
+
+To exit the monitor press `Ctrl + ]`. This does not stop the application on the
+board; reset or power off the board to do that.
+
+## Troubleshooting
+
+**Permission denied** – Check `groups` / `id "$USER"` and confirm `dialout` is
+present in the current session (see section 3.3).
+
+**Serial device not found**
+
+- Confirm the board is powered on.
+- Check the USB cable supports data transfer (not charge-only).
+- Confirm the cable is in the correct USB port on the board.
+- Run `lsusb` before and after connecting the board to see if it is detected.
+
+**Serial port busy** – Close any other terminal or application using the port
+before running `idf.py monitor` again.
