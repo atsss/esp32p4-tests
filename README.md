@@ -21,6 +21,7 @@ ESP-IDF includes FreeRTOS, so it does not need to be installed separately.
 | `hello_world/` | ESP-IDF Hello World example, used to verify the environment |
 | `basic_task/` | Basic FreeRTOS example: two tasks (A every 1 s, B every 2 s) logging a counter |
 | `audio_play_tone/` | Plays a 440 Hz sine wave through the ES8311 codec and speaker (audio step 1) |
+| `audio_play_file/` | Plays a WAV file embedded in flash through the speaker (audio step 2) |
 
 ## 1. Set Up the Development Environment
 
@@ -199,6 +200,37 @@ Pins (from the ESP-IDF `i2s_es8311` example): I2C SDA 7 / SCL 8, I2S MCLK 13 /
 BCLK 12 / WS 10 / DOUT 9 / DIN 11, PA enable 53. Change `VOLUME` in
 `main/audio_play_tone.c` if the tone is too loud or quiet. If there is no sound,
 check that the speaker is connected to the board's speaker header.
+
+### 4.3 Run `audio_play_file`
+
+`audio_play_file` plays `main/sample.wav` (a C major scale, 16 kHz mono 16-bit
+PCM) embedded in the firmware with `EMBED_FILES`. `main/wav.c` parses the WAV
+header, and the codec is opened with the file's sample rate and channel count.
+It plays the file, waits 2 s, and repeats.
+
+```bash
+cd audio_play_file
+idf.py set-target esp32p4
+idf.py -p /dev/ttyACM0 flash monitor
+```
+
+Expected log:
+
+```text
+I (...) AUDIO_FILE: sample.wav: 16000 Hz, 1 ch, 16-bit, 102400 bytes of PCM
+I (...) AUDIO_FILE: Playing
+I (...) AUDIO_FILE: Done
+```
+
+To play your own file, replace `main/sample.wav` with any uncompressed 16-bit
+mono/stereo PCM WAV. Convert other files with, for example:
+
+```bash
+ffmpeg -i input.mp3 -ar 16000 -ac 1 -c:a pcm_s16le main/sample.wav
+```
+
+The embedded file lives in flash (the app partition is 1 MB by default), so keep
+it small. `tools/make_wav.py` regenerates the default sample.
 
 ## Troubleshooting
 
