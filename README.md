@@ -20,6 +20,7 @@ ESP-IDF includes FreeRTOS, so it does not need to be installed separately.
 |---|---|
 | `hello_world/` | ESP-IDF Hello World example, used to verify the environment |
 | `basic_task/` | Basic FreeRTOS example: two tasks (A every 1 s, B every 2 s) logging a counter |
+| `audio_play_tone/` | Plays a 440 Hz sine wave through the ES8311 codec and speaker (audio step 1) |
 
 ## 1. Set Up the Development Environment
 
@@ -174,6 +175,30 @@ I (...) FREERTOS_TEST: Task A running. Counter: 1
 I (...) FREERTOS_TEST: Task B running. Counter: 1
 I (...) FREERTOS_TEST: Task A running. Counter: 2
 ```
+
+### 4.2 Run `audio_play_tone`
+
+`audio_play_tone` plays a continuous 440 Hz sine wave through the on-board
+ES8311 codec and speaker. It uses the `espressif/esp_codec_dev` component, which
+the IDF component manager downloads on the first build (network required).
+
+```bash
+cd audio_play_tone
+idf.py set-target esp32p4
+idf.py -p /dev/ttyACM0 flash monitor
+```
+
+Expected: a steady tone from the speaker, and this log:
+
+```text
+I (...) AUDIO_TONE: Starting audio tone demo (440 Hz, 16000 Hz sample rate)
+I (...) AUDIO_TONE: Playing tone
+```
+
+Pins (from the ESP-IDF `i2s_es8311` example): I2C SDA 7 / SCL 8, I2S MCLK 13 /
+BCLK 12 / WS 10 / DOUT 9 / DIN 11, PA enable 53. Change `VOLUME` in
+`main/audio_play_tone.c` if the tone is too loud or quiet. If there is no sound,
+check that the speaker is connected to the board's speaker header.
 
 ## Troubleshooting
 

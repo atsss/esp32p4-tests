@@ -1,6 +1,9 @@
 # ESP-IDF build output
 build/
 
+# ESP-IDF component manager downloads
+managed_components/
+
 # ESP-IDF generated files
 sdkconfig.old
 sdkconfig.backup
