@@ -108,9 +108,14 @@ connectors; check the board documentation if unsure).
 ```bash
 lsusb
 ls -l /dev/ttyACM* /dev/ttyUSB* 2>/dev/null
+ls -l /dev/serial/by-id/
 ```
 
-The board typically appears as `/dev/ttyACM0` or `/dev/ttyUSB0`.
+The board appears as `/dev/ttyACM<N>` or `/dev/ttyUSB<N>`, but the number is
+**not fixed**: other USB devices (for example a monitor with a USB hub) can take
+`ttyACM0`. Look for the entry named `Espressif_USB_JTAG_serial_debug_unit` in
+`/dev/serial/by-id/` and use the `ttyACM<N>` it points to. You can also pass
+that by-id path directly to `idf.py -p`, which does not change with plug order.
 
 ### 3.3 Add your user to the `dialout` group
 
@@ -138,7 +143,8 @@ cd hello_world
 idf.py -p /dev/ttyACM0 flash monitor
 ```
 
-Replace `/dev/ttyACM0` with the device found in section 3.2.
+Replace `/dev/ttyACM0` with the device found in section 3.2. The examples below
+use `/dev/ttyACM0` too; substitute your own port.
 
 - `flash` writes the built application to the ESP32-P4.
 - `monitor` opens the serial monitor.
@@ -241,6 +247,25 @@ reset. Unplug the USB cable, plug it back in, and run `idf.py monitor` again.
 
 **Permission denied** – Check `groups` / `id "$USER"` and confirm `dialout` is
 present in the current session (see section 3.3).
+
+**`Failed to connect to ESP32-P4: No serial data received`** – esptool opened
+the port but the chip did not answer. Check these in order:
+
+1. **Wrong port.** The most common cause. If another USB device owns
+   `/dev/ttyACM0`, the board is on a different number (e.g. `ttyACM1`). Run
+   `ls -l /dev/serial/by-id/` and pick the `Espressif_USB_JTAG_serial_debug_unit`
+   entry (see section 3.2).
+2. **The running app is blocking the auto-reset.** If the firmware currently on
+   the board uses the USB pins or reconfigures them, or is crashing in a loop,
+   esptool's automatic reset into download mode can fail. Force download mode
+   manually: hold **BOOT**, tap **RESET**, release **BOOT**, then immediately
+   run `idf.py -p <port> flash`. Press **RESET** afterwards to start the app.
+3. **Wrong USB connector.** Use the one for the USB Serial/JTAG interface, not
+   the USB-OTG one.
+4. **Port busy.** Close any running `idf.py monitor` or other serial program.
+5. **Bad USB state, cable, or hub.** Unplug and replug, try another data cable,
+   or plug into the host directly instead of through a hub. `lsusb | grep 303a`
+   should list the board.
 
 **Serial device not found**
 
