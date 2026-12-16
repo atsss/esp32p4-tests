@@ -23,7 +23,7 @@ static const char *TAG = "AUDIO_RECORD";
 #define MCLK_MULTIPLE   256
 #define RECORD_SECONDS  5
 #define VOLUME          60      /* 0-100, playback */
-#define MIC_GAIN_DB     24      /* ES8311 ADC gain */
+#define MIC_GAIN_DB     42      /* ES8311 analog mic gain: 0-42 dB in 6 dB steps */
 #define CHUNK_BYTES     4096
 
 #define I2C_PORT      I2C_NUM_0

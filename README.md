@@ -263,9 +263,27 @@ I (...) AUDIO_RECORD: Done
 
 The peak amplitude helps check the mic: a value near 0 in a quiet room is
 normal, while a value that is always 0 means no signal is arriving, and a value
-at 32767 means clipping. Tune `MIC_GAIN_DB` and `VOLUME` in
-`main/audio_record.c`. If you hear feedback or echo during playback, lower
+at 32767 means clipping. If you hear feedback or echo during playback, lower
 `VOLUME` or move away from the speaker.
+
+#### Tuning the microphone level
+
+If your voice sounds too quiet, raise the **microphone input gain**
+(`MIC_GAIN_DB` in `main/audio_record.c`, currently 42, the maximum) rather than the speaker
+`VOLUME`.
+
+- The ES8311 analog preamp works in 6 dB steps: 0, 6, 12, 18, 24, 30, 36 and
+  42 dB. Values in between round down to the step below. Each step doubles the
+  amplitude.
+- Use the logged peak amplitude to tune it. For normal speech, aim for a peak of
+  roughly 10000-25000. A peak of only a few thousand means there is room for
+  more gain; 32767 means clipping, so go back one step.
+- More gain also amplifies background noise. Speaking within 10-20 cm of the
+  board helps more than a higher gain step does, and keep the speaker away from
+  the mic.
+- If 42 dB is still too quiet, apply software gain to the recorded buffer
+  (multiply the samples and clamp to +/-32767, or normalize the peak). This also
+  amplifies the noise floor.
 
 ## Troubleshooting
 
