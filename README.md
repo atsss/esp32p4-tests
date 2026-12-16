@@ -24,6 +24,7 @@ ESP-IDF includes FreeRTOS, so it does not need to be installed separately.
 | `audio_play_file/` | Plays a WAV file embedded in flash through the speaker (audio step 2) |
 | `audio_record/` | Records 5 s from the on-board mic into RAM, then plays it back (audio step 3) |
 | `audio_record_file/` | Records 10 s from the mic to a WAV file on the SD card, then plays it back (audio step 4) |
+| `wifi_connect/` | Connects to Wi-Fi through the on-board ESP32-C6 and makes an HTTPS request |
 
 ## 1. Set Up the Development Environment
 
@@ -328,6 +329,52 @@ The file is overwritten on every run, and the header is rewritten with the final
 length when recording ends, so a reset in the middle of a recording leaves a
 file with a zero-length header.
 
+### 4.6 Run `wifi_connect`
+
+`wifi_connect` connects to a Wi-Fi network and makes an HTTPS GET request to
+`https://example.com/`, printing the status and the start of the body.
+
+The ESP32-P4 has no Wi-Fi radio. On the ESP32-P4-Function-EV-Board, Wi-Fi comes
+from the on-board **ESP32-C6**, which runs `esp_hosted` slave firmware and is
+connected over SDIO. The `espressif/esp_wifi_remote` and `espressif/esp_hosted`
+components (downloaded by the component manager on first build) expose the
+normal `esp_wifi` API on top of that, so the code looks like a standard station
+example.
+
+**Credentials are not committed.** Copy the template and fill in your network:
+
+```bash
+cd wifi_connect
+cp main/wifi_credentials.h.example main/wifi_credentials.h
+# edit main/wifi_credentials.h and set WIFI_SSID and WIFI_PASSWORD
+```
+
+`main/wifi_credentials.h` is listed in `.gitignore`. The build stops with an
+error if the file is missing.
+
+```bash
+idf.py set-target esp32p4
+idf.py -p /dev/ttyACM0 flash monitor
+```
+
+Expected log:
+
+```text
+I (...) WIFI_CONNECT: Connecting to SSID "<your ssid>" ...
+I (...) WIFI_CONNECT: Got IP: 192.168.x.x
+I (...) WIFI_CONNECT: GET https://example.com/
+<!doctype html> ...
+I (...) WIFI_CONNECT: HTTPS status = 200, content length = ...
+```
+
+The Wi-Fi stack is large, so this project sets a 16 MB flash size and the
+"single app, large" partition table (about 1.5 MB for the app) in
+`sdkconfig.defaults`. With the default 1 MB partition the image barely fits.
+
+The project accepts WPA and WPA2 networks. It does not handle captive portals,
+WPA2-Enterprise, or networks that need a web login; use a plain PSK network or a
+phone hotspot for testing.
+
 ## Troubleshooting
 
 **Boot crash after flashing (`Guru Meditation Error` in ROM,
@@ -367,6 +414,12 @@ the port but the chip did not answer. Check these in order:
 **SD card: `SD mount failed`** – Check that a card is inserted, formatted as
 FAT32 (not exFAT, which is the default for cards over 32 GB), and fully seated.
 Power-cycle the board after inserting the card.
+
+**Wi-Fi: retries until `Failed to connect`** – The log prints the disconnect
+reason code. Check the SSID and password in `main/wifi_credentials.h`, that the
+network is 2.4 GHz or 5 GHz PSK (not Enterprise or a captive portal), and that
+the board is in range. If the log shows `esp_hosted` or SDIO timeouts instead,
+the ESP32-C6 is not answering; power-cycle the board.
 
 **Serial port busy** – Close any other terminal or application using the port
 before running `idf.py monitor` again.
