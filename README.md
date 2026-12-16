@@ -23,6 +23,7 @@ ESP-IDF includes FreeRTOS, so it does not need to be installed separately.
 | `audio_play_tone/` | Plays a 440 Hz sine wave through the ES8311 codec and speaker (audio step 1) |
 | `audio_play_file/` | Plays a WAV file embedded in flash through the speaker (audio step 2) |
 | `audio_record/` | Records 5 s from the on-board mic into RAM, then plays it back (audio step 3) |
+| `audio_record_file/` | Records 10 s from the mic to a WAV file on the SD card, then plays it back (audio step 4) |
 
 ## 1. Set Up the Development Environment
 
@@ -285,6 +286,48 @@ If your voice sounds too quiet, raise the **microphone input gain**
   (multiply the samples and clamp to +/-32767, or normalize the peak). This also
   amplifies the noise floor.
 
+### 4.5 Run `audio_record_file`
+
+`audio_record_file` records 10 s from the on-board microphone (16 kHz, mono,
+16-bit) to `/sdcard/rec.wav` on the SD card, then plays the file back through
+the speaker. Unlike `audio_record` it does not keep the recording in RAM, so the
+duration is limited by the card, not by memory.
+
+Requirements:
+
+- A **FAT32-formatted** microSD card inserted in the board's microSD slot
+  before power-up.
+- The SD slot uses SDMMC slot 0 in 4-bit mode, powered from the on-chip LDO
+  channel 4 (settings from the ESP-IDF `sdmmc` example).
+
+```bash
+cd audio_record_file
+idf.py set-target esp32p4
+idf.py -p /dev/ttyACM0 flash monitor
+```
+
+Expected log (speak after "Recording"):
+
+```text
+I (...) AUDIO_REC_FILE: Recording 10 s to /sdcard/rec.wav ... speak now
+I (...) AUDIO_REC_FILE: Saved 320000 bytes of PCM (10.0 s)
+I (...) AUDIO_REC_FILE: Playing /sdcard/rec.wav
+I (...) AUDIO_REC_FILE: Done. SD card unmounted, safe to remove. Reset the board to record again.
+```
+
+The program records once, then stops. Press **RESET** to record again; the file
+is overwritten. To inspect the audio, remove the card after the "safe to remove"
+message and play `rec.wav` on your PC.
+
+A record task reads the codec and passes the audio through a stream buffer to
+the main task, which writes it to the card. This keeps occasional slow SD writes
+from overflowing the I2S receive buffer. If you see `Stream buffer full, audio
+dropped`, the card is too slow; try another card.
+
+The file is overwritten on every run, and the header is rewritten with the final
+length when recording ends, so a reset in the middle of a recording leaves a
+file with a zero-length header.
+
 ## Troubleshooting
 
 **Boot crash after flashing (`Guru Meditation Error` in ROM,
@@ -320,6 +363,10 @@ the port but the chip did not answer. Check these in order:
 - Check the USB cable supports data transfer (not charge-only).
 - Confirm the cable is in the correct USB port on the board.
 - Run `lsusb` before and after connecting the board to see if it is detected.
+
+**SD card: `SD mount failed`** – Check that a card is inserted, formatted as
+FAT32 (not exFAT, which is the default for cards over 32 GB), and fully seated.
+Power-cycle the board after inserting the card.
 
 **Serial port busy** – Close any other terminal or application using the port
 before running `idf.py monitor` again.
