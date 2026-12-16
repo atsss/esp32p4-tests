@@ -22,6 +22,7 @@ ESP-IDF includes FreeRTOS, so it does not need to be installed separately.
 | `basic_task/` | Basic FreeRTOS example: two tasks (A every 1 s, B every 2 s) logging a counter |
 | `audio_play_tone/` | Plays a 440 Hz sine wave through the ES8311 codec and speaker (audio step 1) |
 | `audio_play_file/` | Plays a WAV file embedded in flash through the speaker (audio step 2) |
+| `audio_record/` | Records 5 s from the on-board mic into RAM, then plays it back (audio step 3) |
 
 ## 1. Set Up the Development Environment
 
@@ -237,6 +238,52 @@ ffmpeg -i input.mp3 -ar 16000 -ac 1 -c:a pcm_s16le main/sample.wav
 
 The embedded file lives in flash (the app partition is 1 MB by default), so keep
 it small. `tools/make_wav.py` regenerates the default sample.
+
+### 4.4 Run `audio_record`
+
+`audio_record` records 5 s from the on-board microphone (16 kHz, mono, 16-bit)
+into a RAM buffer, then plays the recording back through the speaker, and
+repeats. The buffer is about 160 KB, so it fits in internal RAM; PSRAM is not
+needed yet.
+
+```bash
+cd audio_record
+idf.py set-target esp32p4
+idf.py -p /dev/ttyACM0 flash monitor
+```
+
+Expected log (speak after "Recording..."):
+
+```text
+I (...) AUDIO_RECORD: Recording...
+I (...) AUDIO_RECORD: Recorded 160000 bytes, peak amplitude 8000 / 32767
+I (...) AUDIO_RECORD: Playing back...
+I (...) AUDIO_RECORD: Done
+```
+
+The peak amplitude helps check the mic: a value near 0 in a quiet room is
+normal, while a value that is always 0 means no signal is arriving, and a value
+at 32767 means clipping. If you hear feedback or echo during playback, lower
+`VOLUME` or move away from the speaker.
+
+#### Tuning the microphone level
+
+If your voice sounds too quiet, raise the **microphone input gain**
+(`MIC_GAIN_DB` in `main/audio_record.c`, currently 42, the maximum) rather than the speaker
+`VOLUME`.
+
+- The ES8311 analog preamp works in 6 dB steps: 0, 6, 12, 18, 24, 30, 36 and
+  42 dB. Values in between round down to the step below. Each step doubles the
+  amplitude.
+- Use the logged peak amplitude to tune it. For normal speech, aim for a peak of
+  roughly 10000-25000. A peak of only a few thousand means there is room for
+  more gain; 32767 means clipping, so go back one step.
+- More gain also amplifies background noise. Speaking within 10-20 cm of the
+  board helps more than a higher gain step does, and keep the speaker away from
+  the mic.
+- If 42 dB is still too quiet, apply software gain to the recorded buffer
+  (multiply the samples and clamp to +/-32767, or normalize the peak). This also
+  amplifies the noise floor.
 
 ## Troubleshooting
 
