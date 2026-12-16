@@ -27,6 +27,7 @@ ESP-IDF includes FreeRTOS, so it does not need to be installed separately.
 | `wifi_connect/` | Connects to Wi-Fi through the on-board ESP32-C6 and makes an HTTPS request |
 | `wake_word/` | Continuously listens to the mic and detects the wake word "Hi,ESP" with esp-sr |
 | `websocket_echo/` | Connects to Wi-Fi, opens a TLS WebSocket to an echo server, sends text/binary messages and logs the echoes |
+| `realtime_api_text/` | Sends a text message to the OpenAI Realtime API over a WebSocket and logs the streamed text reply |
 
 ## 1. Set Up the Development Environment
 
@@ -509,6 +510,66 @@ Notes:
   that echoes frames works. For a `ws://` (no TLS) server the certificate bundle is
   not used.
 
+### 4.9 Run `realtime_api_text`
+
+`realtime_api_text` talks to the **OpenAI Realtime API** over a WebSocket using
+text only (no audio yet). It connects to Wi-Fi, opens
+`wss://api.openai.com/v1/realtime?model=<model>`, and walks through the protocol:
+
+```text
+server: session.created
+client: session.update          (output_modalities: ["text"], short instructions)
+server: session.updated
+client: conversation.item.create (user message, content type "input_text")
+client: response.create
+server: response.output_text.delta ... (streamed reply)  ->  response.done
+```
+
+The reply text is printed as it streams in. Incoming events that arrive in
+several WebSocket fragments are reassembled before being parsed (events over
+48 KB are dropped). The WebSocket task only parses events and posts codes to a
+queue; `app_main` does all the sending.
+
+**Two credentials files, neither committed.** Both are listed in `.gitignore`:
+
+```bash
+cd realtime_api_text
+cp main/wifi_credentials.h.example main/wifi_credentials.h      # WIFI_SSID, WIFI_PASSWORD
+cp main/openai_credentials.h.example main/openai_credentials.h  # OPENAI_API_KEY
+# edit both files
+idf.py set-target esp32p4
+idf.py -p /dev/ttyACM0 flash monitor
+```
+
+The key is sent as an `Authorization: Bearer` header and is never logged. If
+`OPENAI_API_KEY` is still the placeholder, the program stops with a message
+instead of connecting.
+
+Expected log:
+
+```text
+I (...) REALTIME_TEXT: Connecting to wss://api.openai.com/v1/realtime?model=...
+I (...) REALTIME_TEXT: WebSocket connected
+I (...) REALTIME_TEXT: <- session.created
+I (...) REALTIME_TEXT: -> session.update (text output only)
+I (...) REALTIME_TEXT: <- session.updated
+I (...) REALTIME_TEXT: user says: Say hello to the ESP32-P4 board in one short sentence.
+Hello, ESP32-P4! ...
+I (...) REALTIME_TEXT: <- response.done (status: completed)
+```
+
+Notes:
+
+- **Cost:** the Realtime API is billed per use. One short text exchange costs very
+  little, and the program runs the exchange once per boot. The connection then
+  stays open until you reset the board.
+- **Model name:** `REALTIME_MODEL` in `main/realtime_api_text.c` was taken from the
+  OpenAI docs and may change. If the server answers with an `error` event about
+  the model, check the current model list and update the constant.
+- The `OpenAI-Beta: realtime=v1` header is not sent; the current docs do not use it.
+- Server events other than the ones handled are logged by name only.
+- Sessions last at most 60 minutes.
+
 ## Troubleshooting
 
 **Boot crash after flashing (`Guru Meditation Error` in ROM,
@@ -559,6 +620,11 @@ the ESP32-C6 is not answering; power-cycle the board.
 flashed. Use `idf.py flash` (not only `app-flash`) so that `srmodels.bin` is
 written to the `model` partition, and make sure `partitions.csv` is used
 (`CONFIG_PARTITION_TABLE_CUSTOM=y`).
+
+**Realtime API: `error` event or immediate disconnect** – A 401 or
+`invalid_api_key` means the key in `main/openai_credentials.h` is wrong or
+missing credit. An error mentioning the model means `REALTIME_MODEL` is no longer
+valid; update it from the OpenAI docs. The error message and code are logged.
 
 **Serial port busy** – Close any other terminal or application using the port
 before running `idf.py monitor` again.

@@ -1,0 +1,5 @@
+dependencies:
+  espressif/esp_wifi_remote: ">=0.10,<2.0"
+  espressif/esp_hosted: "~2"
+  espressif/esp_websocket_client: "^1.2.0"
+  espressif/cjson: "*"
