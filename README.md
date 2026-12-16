@@ -25,6 +25,7 @@ ESP-IDF includes FreeRTOS, so it does not need to be installed separately.
 | `audio_record/` | Records 5 s from the on-board mic into RAM, then plays it back (audio step 3) |
 | `audio_record_file/` | Records 10 s from the mic to a WAV file on the SD card, then plays it back (audio step 4) |
 | `wifi_connect/` | Connects to Wi-Fi through the on-board ESP32-C6 and makes an HTTPS request |
+| `wake_word/` | Continuously listens to the mic and detects the wake word "Hi,ESP" with esp-sr |
 
 ## 1. Set Up the Development Environment
 
@@ -375,6 +376,92 @@ The project accepts WPA and WPA2 networks. It does not handle captive portals,
 WPA2-Enterprise, or networks that need a web login; use a plain PSK network or a
 phone hotspot for testing.
 
+### 4.7 Run `wake_word`
+
+`wake_word` reads the on-board microphone continuously (16 kHz, mono) and runs
+it through the **esp-sr** audio front end (noise suppression, VAD, AGC) and the
+**WakeNet9** wake word engine. When it hears **"Hi, ESP"**, it logs a message.
+
+```bash
+cd wake_word
+idf.py set-target esp32p4
+idf.py -p /dev/ttyACM0 flash monitor
+```
+
+The first build downloads `espressif/esp-sr` (and `esp-dl`) through the
+component manager. Flashing writes three things: the app, the partition table,
+and the packed wake word model (`srmodels.bin`) into the `model` partition.
+
+Expected log, then say "Hi, ESP" near the board:
+
+```text
+I (...) WAKE_WORD: Free heap: internal ..., PSRAM ...
+I (...) WAKE_WORD: Feeding AFE: ... samples x 1 ch per chunk
+I (...) WAKE_WORD: Listening for the wake word "wn9_hiesp" ...
+I (...) WAKE_WORD: *** Wake word detected (#1) *** word index 1, volume -30.0 dBFS
+```
+
+How it is set up (`sdkconfig.defaults`, `partitions.csv`):
+
+- esp-sr needs **PSRAM**, so `CONFIG_SPIRAM=y` is set.
+- The models live in a dedicated 5 MB `model` partition, which needs a custom
+  partition table and the 16 MB flash size. The esp-sr component packs the models
+  chosen under `ESP Speech Recognition` in `menuconfig` (`CONFIG_SR_WN_*`) into
+  `srmodels.bin` and flashes it to that partition automatically.
+- A feed task reads the mic and feeds the AFE; a detect task fetches results and
+  checks `wakeup_state`. They run on separate cores.
+- The AFE input format is `"M"` (one mic channel, no playback reference), so
+  echo cancellation is off. That is fine here because nothing is played. It will
+  matter in the final assistant, which plays audio while listening (the format
+  would become `"MR"`).
+
+WakeNet ships with a fixed set of wake words ("Hi,ESP", "Hi,Lexin", "Alexa", and
+others; run `idf.py menuconfig` and see `ESP Speech Recognition`). A custom wake
+word requires a model trained by Espressif. Change `MIC_GAIN_DB` in
+`main/wake_word.c` if detection is unreliable; the AFE has its own AGC, so the
+mic gain mostly matters for very quiet speakers.
+
+#### Flash partitions vs. PSRAM
+
+Do not confuse the two memories. **Flash** is non-volatile storage (firmware,
+model files, settings) and is divided into partitions by `partitions.csv`.
+**PSRAM** is volatile RAM that the running program allocates from (the esp-sr
+front end and model use it for working memory). It is one heap and is not
+partitioned; the sizes below do not come out of it. At startup the program logs
+`Free heap: internal ..., PSRAM ...`, which shows how much PSRAM is free once the
+AFE is loaded.
+
+`CONFIG_ESPTOOLPY_FLASHSIZE_16MB` tells the tools the size of the board's flash
+chip. The default is 2 MB, which cannot hold the partitions below.
+
+```text
+Offset      Name      Size    Contents
+0x000000    -         64 KB   bootloader and partition table (fixed by ESP-IDF)
+0x009000    nvs       24 KB   non-volatile key/value storage
+0x00f000    phy_init   4 KB   RF calibration data
+0x010000    factory    3 MB   the app (this project uses about 1.1 MB)
+0x310000    model      5 MB   srmodels.bin, the wake word model (about 290 KB)
+0x810000    (unused)  ~8 MB   free flash, not allocated to anything
+```
+
+The partitions are deliberately larger than this project needs, to leave room
+for the later steps:
+
+- **app (3 MB):** the final assistant combines Wi-Fi, TLS/WebSocket, esp-sr and
+  the codec. The `wifi_connect` image alone is about 1 MB, so step 10 will be
+  much bigger than this project.
+- **model (5 MB):** one wake word model is small, but a second wake word or a
+  larger noise suppression or VAD model needs more space.
+- **unused (~8 MB):** free. It could later hold a second app slot for OTA
+  updates or a filesystem for audio or settings. Nothing is planned yet.
+
+The `model` offset is not written in `partitions.csv` (it is left empty), so
+ESP-IDF places it right after `factory`. The esp-sr component finds the
+partition by its name `model`, packs `srmodels.bin`, and flashes it there with
+`idf.py flash`. The partition table only takes effect after a full flash; run
+`idf.py erase-flash` first if you change partition sizes on a board that already
+has another layout.
+
 ## Troubleshooting
 
 **Boot crash after flashing (`Guru Meditation Error` in ROM,
@@ -420,6 +507,11 @@ reason code. Check the SSID and password in `main/wifi_credentials.h`, that the
 network is 2.4 GHz or 5 GHz PSK (not Enterprise or a captive portal), and that
 the board is in range. If the log shows `esp_hosted` or SDIO timeouts instead,
 the ESP32-C6 is not answering; power-cycle the board.
+
+**Wake word: `No models found in the "model" partition`** – The model was not
+flashed. Use `idf.py flash` (not only `app-flash`) so that `srmodels.bin` is
+written to the `model` partition, and make sure `partitions.csv` is used
+(`CONFIG_PARTITION_TABLE_CUSTOM=y`).
 
 **Serial port busy** – Close any other terminal or application using the port
 before running `idf.py monitor` again.
