@@ -26,6 +26,7 @@ ESP-IDF includes FreeRTOS, so it does not need to be installed separately.
 | `audio_record_file/` | Records 10 s from the mic to a WAV file on the SD card, then plays it back (audio step 4) |
 | `wifi_connect/` | Connects to Wi-Fi through the on-board ESP32-C6 and makes an HTTPS request |
 | `wake_word/` | Continuously listens to the mic and detects the wake word "Hi,ESP" with esp-sr |
+| `websocket_echo/` | Connects to Wi-Fi, opens a TLS WebSocket to an echo server, sends text/binary messages and logs the echoes |
 
 ## 1. Set Up the Development Environment
 
@@ -461,6 +462,52 @@ partition by its name `model`, packs `srmodels.bin`, and flashes it there with
 `idf.py flash`. The partition table only takes effect after a full flash; run
 `idf.py erase-flash` first if you change partition sizes on a board that already
 has another layout.
+
+### 4.8 Run `websocket_echo`
+
+`websocket_echo` connects to Wi-Fi (as in `wifi_connect`), opens a **TLS
+WebSocket** (`wss://echo.websocket.org`) with the `espressif/esp_websocket_client`
+component, and sends a message every 3 s. Every 4th message is a binary frame;
+the rest are text. It logs everything the server echoes back, plus the time since
+the last send. This is the transport that the later Realtime API steps build on.
+
+Credentials are set up the same way as `wifi_connect` (not committed):
+
+```bash
+cd websocket_echo
+cp main/wifi_credentials.h.example main/wifi_credentials.h
+# edit main/wifi_credentials.h and set WIFI_SSID and WIFI_PASSWORD
+idf.py set-target esp32p4
+idf.py -p /dev/ttyACM0 flash monitor
+```
+
+Expected log:
+
+```text
+I (...) WS_ECHO: Got IP: 192.168.x.x
+I (...) WS_ECHO: WebSocket connected to wss://echo.websocket.org
+I (...) WS_ECHO: <- text   (...): Request served by ...        <- greeting from the server
+I (...) WS_ECHO: -> text   (25 bytes): hello from esp32-p4 #1
+I (...) WS_ECHO: <- text   (25 bytes): hello from esp32-p4 #1  [~NN ms since last send]
+...
+I (...) WS_ECHO: -> binary (8 bytes)
+I (...) WS_ECHO: <- binary (8 bytes)
+```
+
+Notes:
+
+- The server's greeting (`Request served by ...`) arrives right after connecting,
+  so its "ms since last send" value is meaningless.
+- To test reconnection, turn off your Wi-Fi access point or block the server for a
+  moment. The log shows `WebSocket disconnected`, and the client reconnects by
+  itself (`reconnect_timeout_ms`) once the network is back.
+- A ping is sent every 10 s to keep the connection alive.
+- Only the first fragment of a received message is logged. That is fine for these
+  tiny messages. The Realtime API sends larger JSON events, which will need
+  fragment reassembly.
+- To use another server, change `WS_URI` in `main/websocket_echo.c`. Any server
+  that echoes frames works. For a `ws://` (no TLS) server the certificate bundle is
+  not used.
 
 ## Troubleshooting
 
