@@ -1,0 +1,12 @@
+CONFIG_IDF_TARGET="esp32p4"
+CONFIG_CODEC_I2C_BACKWARD_COMPATIBLE=n
+
+# esp-sr needs PSRAM, a model partition and a larger flash
+CONFIG_SPIRAM=y
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+CONFIG_FREERTOS_HZ=1000
+
+# Wake word model packed into the "model" partition: "Hi,ESP" (WakeNet9)
+CONFIG_SR_WN_WN9_HIESP=y
