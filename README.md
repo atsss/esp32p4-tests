@@ -28,6 +28,7 @@ ESP-IDF includes FreeRTOS, so it does not need to be installed separately.
 | `wake_word/` | Continuously listens to the mic and detects the wake word "Hi,ESP" with esp-sr |
 | `websocket_echo/` | Connects to Wi-Fi, opens a TLS WebSocket to an echo server, sends text/binary messages and logs the echoes |
 | `realtime_api_text/` | Sends a text message to the OpenAI Realtime API over a WebSocket and logs the streamed text reply |
+| `realtime_api_audio/` | Voice conversation with the OpenAI Realtime API: mic audio up, spoken reply through the speaker |
 
 ## 1. Set Up the Development Environment
 
@@ -626,6 +627,86 @@ Notes:
   with `openssl s_client -showcerts -connect api.openai.com:443`.
 - Server events other than the ones handled are logged by name only.
 - Sessions last at most 60 minutes.
+
+### 4.10 Run `realtime_api_audio`
+
+`realtime_api_audio` is a voice conversation with the OpenAI Realtime API: speak
+to the board and it answers out loud.
+
+```text
+microphone -> 24 kHz PCM16 -> base64 -> input_audio_buffer.append   ---> OpenAI
+speaker    <- 24 kHz PCM16 <- base64 <- response.output_audio.delta <--- OpenAI
+```
+
+There is no button: **server VAD** detects when you stop talking and the server
+answers by itself. Both directions use 24 kHz mono 16-bit PCM, the API's native
+format, so the codec is simply opened at 24 kHz and no resampling is needed.
+
+Setup is the same as `realtime_api_text` (section 4.9): Wi-Fi from the
+git-ignored `main/wifi_credentials.h`, and the API key from the `creds`
+partition. The partition table is identical, so **a key you already provisioned
+for `realtime_api_text` is found here too** (flashing the app does not touch the
+`creds` partition).
+
+```bash
+cd realtime_api_audio
+cp main/wifi_credentials.h.example main/wifi_credentials.h      # edit it (skip if it exists)
+idf.py set-target esp32p4
+idf.py -p <port> flash
+tools/provision.sh <port> --check                               # is a key stored?
+tools/provision.sh <port>                                       # if not, provision one
+idf.py -p <port> monitor
+```
+
+Expected log: the model first says a short greeting (`SPEAK_GREETING`, which
+also tests the speaker), then it listens:
+
+```text
+I (...) REALTIME_AUDIO: <- session.updated
+I (...) REALTIME_AUDIO: Session ready. Streaming the microphone (limit 300 s).
+I (...) REALTIME_AUDIO: Mic muted (reply in progress)
+I (...) REALTIME_AUDIO: <- response.done (status: completed)
+I (...) REALTIME_AUDIO: Playback finished
+I (...) REALTIME_AUDIO: Listening...
+I (...) REALTIME_AUDIO: <- speech started
+I (...) REALTIME_AUDIO: <- speech stopped
+I (...) REALTIME_AUDIO: <- response.created
+```
+
+The reply transcript is printed as it is spoken. Settings are `#define`s at the top
+of `main/realtime_api_audio.c`:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `SESSION_LIMIT_S` | 300 | Stops streaming and closes the connection after this long, to cap the bill |
+| `HALF_DUPLEX` | 1 | Mute the mic while a reply plays (see below) |
+| `MIC_HOLDOFF_MS` | 700 | Keep the mic muted this long after playback ends (room echo tail) |
+| `SPEAK_GREETING` | 1 | The model greets you at the start |
+| `USER_TRANSCRIPT` | 0 | Also log a transcript of what *you* said (extra cost, useful to debug what the model heard) |
+| `MIC_GAIN_DB`, `SPEAKER_VOLUME` | 36, 60 | Mic gain (6 dB steps) and speaker volume |
+| `VOICE`, `INSTRUCTIONS` | `marin`, short answers | Voice and system prompt |
+
+**Echo and barge-in.** The board has no echo cancellation yet, so the mic would
+hear the speaker and the model would talk to itself. In the default **half-duplex**
+mode the board stops uploading audio while a reply is generated or played, and for
+`MIC_HOLDOFF_MS` afterwards, so you cannot interrupt a reply. With **headphones**
+you can set `HALF_DUPLEX` to 0: the server then cancels the reply when you start
+talking (`interrupt_response`), the board drops the queued audio at once, and it
+sends `conversation.item.truncate` with the amount actually played, so the model
+knows what you heard. True barge-in over the speaker needs acoustic echo
+cancellation, which the final voice assistant step will add together with the wake
+word engine.
+
+**Memory.** This project enables PSRAM (`CONFIG_SPIRAM_USE_MALLOC`). Reply audio
+is buffered in a 20 s ring buffer in PSRAM, and audio events can be tens of
+kilobytes of base64, so large allocations go to PSRAM automatically. Audio comes
+in faster than real time, so a reply is often fully received a few seconds before
+it finishes playing.
+
+**Cost.** The Realtime API is billed per use, and audio costs much more than the
+text of `realtime_api_text`. I could not confirm from the docs whether silence you
+upload is billed, so treat the streaming time as billable: the 300 s limit exists
+for that reason. Check the pricing page and your usage dashboard.
 
 ## Troubleshooting
 

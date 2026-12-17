@@ -1,0 +1,19 @@
+CONFIG_IDF_TARGET="esp32p4"
+CONFIG_ESP_WIFI_SOFTAP_SUPPORT=n
+CONFIG_CODEC_I2C_BACKWARD_COMPATIBLE=n
+CONFIG_FREERTOS_HZ=1000
+
+# 16 MB flash; same partition table as realtime_api_text, so a key provisioned
+# for that project is also found here (the "creds" partition is not touched by
+# flashing the app).
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+
+# Extra root certificate for api.openai.com (see realtime_api_text)
+CONFIG_MBEDTLS_CUSTOM_CERTIFICATE_BUNDLE=y
+CONFIG_MBEDTLS_CUSTOM_CERTIFICATE_BUNDLE_PATH="certs"
+
+# PSRAM: large allocations (audio ring buffer, big JSON events) go to PSRAM
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_USE_MALLOC=y
