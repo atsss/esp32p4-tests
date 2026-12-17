@@ -787,6 +787,25 @@ The speaker volume matters: a louder speaker gives more echo, and the AEC cannot
 remove everything. If the assistant sometimes interrupts itself, lower
 `SPEAKER_VOLUME`.
 
+## 5. Host Unit Tests (no board needed)
+
+The hardware-independent logic of `voice_timer` has GoogleTest unit tests that run on a normal computer, with no ESP-IDF and no board. This works on Linux and on macOS (including Apple Silicon), so you can develop and check changes without being able to flash. CI runs the same tests on every pull request.
+
+Run with Docker (from the repo root):
+
+```bash
+docker build -t voice-timer-tests voice_timer/test
+docker run --rm -v "$(pwd)":/workspace voice-timer-tests
+```
+
+Or natively (needs `cmake` and a C/C++ compiler; on macOS: `xcode-select --install` and `brew install cmake`):
+
+```bash
+voice_timer/test/run-tests.sh
+```
+
+See [`voice_timer/test/README.md`](voice_timer/test/README.md) for how the stubs and fakes work and how to add tests.
+
 ## Troubleshooting
 
 **Boot crash after flashing (`Guru Meditation Error` in ROM,
