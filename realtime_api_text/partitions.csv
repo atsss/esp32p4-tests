@@ -1,0 +1,7 @@
+# Name,   Type, SubType, Offset,  Size, Flags
+nvs,      data, nvs,     ,        0x6000,
+phy_init, data, phy,     ,        0x1000,
+factory,  app,  factory, ,        1536K,
+# Per-device secrets (the OpenAI API key), written separately from the firmware
+# by tools/provision.sh. Read-only for the application.
+creds,    data, nvs,     ,        0x6000, readonly

@@ -22,3 +22,6 @@ Thumbs.db
 
 # Local Wi-Fi credentials (never commit)
 wifi_credentials.h
+
+# Local OpenAI API key (never commit)
+openai_credentials.h
