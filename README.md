@@ -779,7 +779,7 @@ Settings (`#define`s at the top of `main/voice_assistant.c`):
 | `CONVERSATION_LIMIT_S` | 180 | Maximum length of one conversation |
 | `AFE_USE_MODE` | `AFE_MODE_HIGH_PERF` | AEC quality/CPU trade-off (`AFE_MODE_LOW_COST` is lighter) |
 | `AEC_SELFTEST`, `AEC_STATS` | 0, 1 | Boot-time echo test / the `AEC:` log line |
-| `MIC_GAIN_DB`, `SPEAKER_VOLUME` | 36, 60 | Mic gain (6 dB steps) and speaker volume |
+| `MIC_GAIN_DB`, `SPEAKER_VOLUME` | 36, 90 | Mic gain (6 dB steps) and speaker volume |
 | `VOICE`, `REALTIME_MODEL` | `marin`, `gpt-realtime-2.1` | Voice and model |
 
 The speaker volume matters: a louder speaker gives more echo, and the AEC cannot

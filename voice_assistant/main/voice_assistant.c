@@ -109,7 +109,7 @@ static const char *TAG = "VOICE";
 #define SAMPLE_RATE        16000   /* board side */
 #define API_RATE           24000   /* OpenAI side */
 #define MIC_GAIN_DB        36      /* ES8311 analog mic gain: 0-42 dB in 6 dB steps */
-#define SPEAKER_VOLUME     60      /* 0-100 */
+#define SPEAKER_VOLUME     90      /* 0-100 */
 
 #define PLAY_RING_BYTES    (SAMPLE_RATE * 2 * 20)                  /* 20 s of 16 kHz audio, in PSRAM */
 #define PLAY_PREBUFFER     (SAMPLE_RATE * 2 * 200 / 1000)          /* 200 ms before playback starts */
