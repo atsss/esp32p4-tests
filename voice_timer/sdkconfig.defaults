@@ -1,0 +1,27 @@
+CONFIG_IDF_TARGET="esp32p4"
+CONFIG_ESP_WIFI_SOFTAP_SUPPORT=n
+CONFIG_CODEC_I2C_BACKWARD_COMPATIBLE=n
+CONFIG_FREERTOS_HZ=1000
+
+# 16 MB flash and a custom partition table (creds + 3 MB app + 5 MB model)
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+
+# Extra root certificate for api.openai.com (see realtime_api_text)
+CONFIG_MBEDTLS_CUSTOM_CERTIFICATE_BUNDLE=y
+CONFIG_MBEDTLS_CUSTOM_CERTIFICATE_BUNDLE_PATH="certs"
+
+# PSRAM: esp-sr, the audio ring buffers and large JSON events live there
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_USE_MALLOC=y
+
+# Wake word model packed into the "model" partition: "Hi,ESP" (WakeNet9)
+CONFIG_SR_WN_WN9_HIESP=y
+
+# The default TCP send buffer/window (5760 B) is smaller than one audio upload
+# message (~6.4 KB), so a short Wi-Fi hiccup stalls the upload and the
+# WebSocket write times out. Use bigger buffers.
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=32768
+CONFIG_LWIP_TCP_WND_DEFAULT=32768
+CONFIG_LWIP_TCP_RECVMBOX_SIZE=16
