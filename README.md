@@ -29,6 +29,7 @@ ESP-IDF includes FreeRTOS, so it does not need to be installed separately.
 | `websocket_echo/` | Connects to Wi-Fi, opens a TLS WebSocket to an echo server, sends text/binary messages and logs the echoes |
 | `realtime_api_text/` | Sends a text message to the OpenAI Realtime API over a WebSocket and logs the streamed text reply |
 | `realtime_api_audio/` | Voice conversation with the OpenAI Realtime API: mic audio up, spoken reply through the speaker |
+| `voice_assistant/` | The final assistant: wake word "Hi, ESP" + Realtime API conversation + echo cancellation (barge-in over the speaker) |
 
 ## 1. Set Up the Development Environment
 
@@ -707,6 +708,83 @@ it finishes playing.
 text of `realtime_api_text`. I could not confirm from the docs whether silence you
 upload is billed, so treat the streaming time as billable: the 300 s limit exists
 for that reason. Check the pricing page and your usage dashboard.
+
+### 4.11 Run `voice_assistant`
+
+`voice_assistant` combines everything: it waits for the wake word, talks with the
+OpenAI Realtime API, and lets you interrupt a reply while the speaker is playing.
+
+```text
+idle:       mic -> AFE (AEC + wake word)            (nothing is uploaded)
+"Hi, ESP":  beep, then AFE-cleaned mic -> 24 kHz -> input_audio_buffer.append -> OpenAI
+            speaker <- 24 kHz <- response.output_audio.delta <- OpenAI
+8 s of silence (or 180 s in total): back to idle
+```
+
+- **Echo cancellation.** The ES8311 can loop the DAC signal back into the right
+  I2S slot, so the board records stereo `[mic, speaker reference]` and feeds both to
+  the esp-sr AFE (`"MR"` format). The AFE removes the speaker sound from the mic
+  signal, so the server VAD does not hear the assistant itself and you can barge in.
+- **Barge-in.** When you speak during a reply the server cancels it
+  (`interrupt_response`), the board flushes the playback buffer and sends
+  `conversation.item.truncate` with what was actually played.
+- **Connection.** The WebSocket session stays open while idle (no audio is sent, so
+  no audio is billed as far as I know; sessions are limited to 60 minutes by the
+  server and are not reconnected automatically).
+- **Memory/flash.** Needs PSRAM. The partition table keeps `creds` at 0x190000 (so a
+  key provisioned for the other Realtime projects works), the app in a 3 MB
+  `factory` partition and the wake word model in a 5 MB `model` partition.
+
+Setup is the same as in section 4.9 (Wi-Fi in `main/wifi_credentials.h`, API key in
+the `creds` partition via `tools/provision.sh`):
+
+```bash
+cd voice_assistant
+cp main/wifi_credentials.h.example main/wifi_credentials.h      # edit it (skip if it exists)
+idf.py set-target esp32p4
+idf.py -p <port> flash
+tools/provision.sh <port> --check                               # is a key stored?
+idf.py -p <port> monitor
+```
+
+Expected log:
+
+```text
+I (...) VOICE: Ready. Say "Hi, ESP" to start talking.
+I (...) VOICE: *** Wake word detected: listening ***
+I (...) VOICE: <- speech started
+I (...) VOICE: <- speech stopped
+I (...) VOICE: <- response.created
+I (...) VOICE: AEC: mic 391, speaker reference 2775, after AEC 335  (-1.3 dB)
+I (...) VOICE: <- speech started          <- you interrupt
+I (...) VOICE: -> conversation.item.truncate
+I (...) VOICE: Playback interrupted
+I (...) VOICE: No activity for 8 s. Back to waiting for the wake word.
+```
+
+The `AEC:` line (once per second while the speaker plays) shows the RMS of the mic,
+of the speaker reference and of the cleaned signal. A reference of 0 while the speaker
+plays means the loopback does not work. On the test board the echo dropped by about
+4-10 dB during replies and the residual stayed near the room noise (150-250 RMS).
+Setting `AEC_SELFTEST` to 1 plays a 4 s noise burst at boot and prints the same
+statistics, to tune the AEC in a quiet room.
+
+Settings (`#define`s at the top of `main/voice_assistant.c`):
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `FULL_DUPLEX` | 1 | Barge-in with AEC. 0 = mute the mic during replies (`MIC_HOLDOFF_MS` afterwards) |
+| `WAKE_BEEP` | 1 | Beep after the wake word (upload starts 300 ms later so the beep is not sent) |
+| `IDLE_TIMEOUT_MS` | 8000 | Silence before returning to the wake word |
+| `CONVERSATION_LIMIT_S` | 180 | Maximum length of one conversation |
+| `AFE_USE_MODE` | `AFE_MODE_HIGH_PERF` | AEC quality/CPU trade-off (`AFE_MODE_LOW_COST` is lighter) |
+| `AEC_SELFTEST`, `AEC_STATS` | 0, 1 | Boot-time echo test / the `AEC:` log line |
+| `MIC_GAIN_DB`, `SPEAKER_VOLUME` | 36, 60 | Mic gain (6 dB steps) and speaker volume |
+| `VOICE`, `REALTIME_MODEL` | `marin`, `gpt-realtime-2.1` | Voice and model |
+
+The speaker volume matters: a louder speaker gives more echo, and the AEC cannot
+remove everything. If the assistant sometimes interrupts itself, lower
+`SPEAKER_VOLUME`.
 
 ## Troubleshooting
 
