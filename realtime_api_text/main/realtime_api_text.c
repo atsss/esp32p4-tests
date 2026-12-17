@@ -12,7 +12,12 @@
  * queue; this app_main task does all the sending.
  *
  * Wi-Fi: on-board ESP32-C6 via esp_hosted / esp_wifi_remote (see wifi_connect).
- * Credentials (Wi-Fi and API key) come from git-ignored headers in main/.
+ * Wi-Fi credentials come from the git-ignored main/wifi_credentials.h.
+ *
+ * The OpenAI API key is NOT built into the firmware. It is read at run time from
+ * the read-only "creds" NVS partition, which tools/provision.sh writes per
+ * device. For convenience during development, an optional git-ignored
+ * main/openai_credentials.h is used as a fallback when the partition has no key.
  */
 #include <inttypes.h>
 #include <stdio.h>
@@ -30,6 +35,7 @@
 #include "freertos/event_groups.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
+#include "nvs.h"
 #include "nvs_flash.h"
 
 #if __has_include("wifi_credentials.h")
@@ -38,10 +44,9 @@
 #error "Missing main/wifi_credentials.h: copy wifi_credentials.h.example and fill it in"
 #endif
 
+/* Optional development fallback; see the note at the top of this file. */
 #if __has_include("openai_credentials.h")
 #include "openai_credentials.h"
-#else
-#error "Missing main/openai_credentials.h: copy openai_credentials.h.example and fill it in"
 #endif
 
 static const char *TAG = "REALTIME_TEXT";
@@ -49,6 +54,10 @@ static const char *TAG = "REALTIME_TEXT";
 /* Model names change over time; check the OpenAI docs if the server rejects this one. */
 #define REALTIME_MODEL     "gpt-realtime-2.1"
 #define REALTIME_URI       "wss://api.openai.com/v1/realtime?model=" REALTIME_MODEL
+#define CREDS_PARTITION    "creds"
+#define CREDS_NAMESPACE    "device"
+#define CREDS_KEY_NAME     "openai_key"
+#define API_KEY_MAX_LEN    256
 #define USER_PROMPT        "Say hello to the ESP32-P4 board in one short sentence."
 #define INSTRUCTIONS       "You are a friendly voice assistant running on a small microcontroller. Keep answers short."
 
@@ -56,6 +65,45 @@ static const char *TAG = "REALTIME_TEXT";
 #define MAX_RETRY          5
 #define WIFI_CONNECTED_BIT BIT0
 #define WIFI_FAIL_BIT      BIT1
+
+/* -------------------------------------------------------------- API key */
+
+static char s_api_key[API_KEY_MAX_LEN];
+static char s_auth_header[API_KEY_MAX_LEN + 32];
+
+/* True if the string looks like a real key and not the template placeholder. */
+static bool key_is_usable(const char *key)
+{
+    return key && strlen(key) >= 10 && strncmp(key, "sk-REPLACE", 10) != 0;
+}
+
+/* Load the API key into s_api_key. Returns the source name, or NULL if none. */
+static const char *load_api_key(void)
+{
+    esp_err_t err = nvs_flash_init_partition(CREDS_PARTITION);
+    if (err == ESP_OK) {
+        nvs_handle_t h;
+        err = nvs_open_from_partition(CREDS_PARTITION, CREDS_NAMESPACE, NVS_READONLY, &h);
+        if (err == ESP_OK) {
+            size_t len = sizeof(s_api_key);
+            err = nvs_get_str(h, CREDS_KEY_NAME, s_api_key, &len);
+            nvs_close(h);
+            if (err == ESP_OK && key_is_usable(s_api_key)) {
+                return "\"" CREDS_PARTITION "\" partition";
+            }
+        }
+    }
+    ESP_LOGW(TAG, "No API key in the \"" CREDS_PARTITION "\" partition (%s)", esp_err_to_name(err));
+
+#ifdef OPENAI_API_KEY
+    if (key_is_usable(OPENAI_API_KEY)) {
+        strlcpy(s_api_key, OPENAI_API_KEY, sizeof(s_api_key));
+        return "openai_credentials.h (development fallback)";
+    }
+#endif
+    s_api_key[0] = '\0';
+    return NULL;
+}
 
 /* ---------------------------------------------------------------- Wi-Fi */
 
@@ -222,7 +270,7 @@ static void ws_event(void *arg, esp_event_base_t base, int32_t id, void *event_d
         }
         break;
     case WEBSOCKET_EVENT_ERROR:
-        ESP_LOGE(TAG, "WebSocket error");
+        ESP_LOGE(TAG, "WebSocket error (see the lines above for the cause)");
         break;
     default:
         break;
@@ -278,17 +326,22 @@ static void send_user_message(esp_websocket_client_handle_t client, const char *
 
 void app_main(void)
 {
-    if (strncmp(OPENAI_API_KEY, "sk-REPLACE", 10) == 0 || strlen(OPENAI_API_KEY) < 10) {
-        ESP_LOGE(TAG, "Set your API key in main/openai_credentials.h, then rebuild");
-        return;
-    }
-
     esp_err_t ret = nvs_flash_init();
     if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         ESP_ERROR_CHECK(nvs_flash_erase());
         ret = nvs_flash_init();
     }
     ESP_ERROR_CHECK(ret);
+
+    const char *key_source = load_api_key();
+    if (!key_source) {
+        ESP_LOGE(TAG, "No API key. Provision one with tools/provision.sh (see the README).");
+        return;
+    }
+    /* Log the source and only the last 4 characters, enough to tell keys apart. */
+    size_t key_len = strlen(s_api_key);
+    ESP_LOGI(TAG, "API key loaded from %s (%u chars, ends with ...%s)", key_source,
+             (unsigned)key_len, s_api_key + key_len - 4);
 
     if (!wifi_connect()) {
         ESP_LOGE(TAG, "Failed to connect to Wi-Fi SSID \"%s\"", WIFI_SSID);
@@ -298,9 +351,10 @@ void app_main(void)
     s_queue = xQueueCreate(16, sizeof(app_event_t));
     assert(s_queue);
 
+    snprintf(s_auth_header, sizeof(s_auth_header), "Authorization: Bearer %s\r\n", s_api_key);
     esp_websocket_client_config_t ws_cfg = {
         .uri = REALTIME_URI,
-        .headers = "Authorization: Bearer " OPENAI_API_KEY "\r\n",
+        .headers = s_auth_header,
         .crt_bundle_attach = esp_crt_bundle_attach,
         .buffer_size = 4096,
         .reconnect_timeout_ms = 3000,
@@ -309,6 +363,9 @@ void app_main(void)
     };
     esp_websocket_client_handle_t client = esp_websocket_client_init(&ws_cfg);
     assert(client);
+    /* The client keeps its own copy of the headers, so wipe ours. */
+    memset(s_auth_header, 0, sizeof(s_auth_header));
+    memset(s_api_key, 0, sizeof(s_api_key));
     ESP_ERROR_CHECK(esp_websocket_register_events(client, WEBSOCKET_EVENT_ANY, ws_event, NULL));
     ESP_LOGI(TAG, "Connecting to %s", REALTIME_URI);
     ESP_ERROR_CHECK(esp_websocket_client_start(client));
