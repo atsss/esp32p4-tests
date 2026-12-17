@@ -530,20 +530,65 @@ several WebSocket fragments are reassembled before being parsed (events over
 48 KB are dropped). The WebSocket task only parses events and posts codes to a
 queue; `app_main` does all the sending.
 
-**Two credentials files, neither committed.** Both are listed in `.gitignore`:
+**Credentials are not built into the firmware.**
+
+- **Wi-Fi** comes from the git-ignored `main/wifi_credentials.h` (copy the
+  `.example`), as in `wifi_connect`.
+- **The OpenAI API key** is read at run time from a read-only NVS partition
+  named `creds` (see `partitions.csv`). `tools/provision.sh` writes it to a board
+  *separately from the firmware*, so the same firmware binary can be flashed to
+  every device and each device gets its own key. This is the same flow a
+  production line would use.
 
 ```bash
 cd realtime_api_text
-cp main/wifi_credentials.h.example main/wifi_credentials.h      # WIFI_SSID, WIFI_PASSWORD
-cp main/openai_credentials.h.example main/openai_credentials.h  # OPENAI_API_KEY
-# edit both files
+cp main/wifi_credentials.h.example main/wifi_credentials.h      # edit it
 idf.py set-target esp32p4
-idf.py -p /dev/ttyACM0 flash monitor
+idf.py -p <port> flash                    # 1. flash the firmware (once)
+read -rs OPENAI_API_KEY && export OPENAI_API_KEY    # 2. type the key, hidden
+tools/provision.sh <port>                 #    write it to the "creds" partition
+idf.py -p <port> monitor                  # 3. run
 ```
 
-The key is sent as an `Authorization: Bearer` header and is never logged. If
-`OPENAI_API_KEY` is still the placeholder, the program stops with a message
-instead of connecting.
+`<port>` is the serial device; prefer the `/dev/serial/by-id/...` path (section
+3.2). `provision.sh` needs ESP-IDF activated and the firmware flashed first, since
+it reads the partition table from the board. It takes the key from
+`OPENAI_API_KEY` or a hidden prompt, never from an argument, so it does not land
+in shell history or `ps` output. Its temporary files are in a private directory
+and are deleted on exit.
+
+**Changing a device's key does not need a rebuild or a reflash of the app.** Run
+`tools/provision.sh <port>` again with another key and reset the board. To remove
+the key: `tools/provision.sh <port> --erase`.
+
+To check what a board holds without printing the key:
+
+```bash
+tools/provision.sh <port> --check
+# Partition: "creds" found (offset and size: 0x190000 0x6000)
+# Key:       stored (164 chars, ends with ...PbEA)
+```
+
+`--check` reads the partition table and the `creds` partition from the board and
+prints only the key's length and last 4 characters. It exits with status 1 if the
+partition is missing from the board (flash the firmware first) or holds no key.
+
+At boot the log shows where the key came from and its last 4 characters (to tell
+keys apart), for example
+`API key loaded from "creds" partition (164 chars, ends with ...wxyz)`. The
+full key is never logged. The firmware wipes its own copies of the key after
+handing it to the WebSocket client.
+
+*Optional development fallback:* if the partition has no key, the firmware uses
+`OPENAI_API_KEY` from an optional git-ignored `main/openai_credentials.h` (copy
+the `.example`). Without either, it stops with `No API key`.
+
+**Security note.** The key is stored in plain text in flash, so anyone with
+physical access to a board can read it. That is fine for a prototype. For
+production, enable flash/NVS encryption (the eFuse settings are irreversible, so
+try them on a spare board), and better, do not put the OpenAI key on devices at
+all: give each device its own identity and have a backend you control issue
+short-lived tokens.
 
 Expected log:
 
@@ -567,6 +612,18 @@ Notes:
   OpenAI docs and may change. If the server answers with an `error` event about
   the model, check the current model list and update the constant.
 - The `OpenAI-Beta: realtime=v1` header is not sent; the current docs do not use it.
+- **Extra root certificate.** `api.openai.com` sends a chain that ends with
+  Google's `GTS Root R4` cross-signed by the legacy **GlobalSign Root CA** (R1).
+  That legacy root is no longer in Mozilla's list, so it is missing from
+  ESP-IDF's default certificate bundle, and ESP-IDF's check then fails with
+  `esp-x509-crt-bundle: Failed to verify certificate` (OpenSSL and browsers do
+  not care, because they stop at `GTS Root R4`). `certs/globalsign_root_ca_r1.pem`
+  adds that root to the bundle (`CONFIG_MBEDTLS_CUSTOM_CERTIFICATE_BUNDLE` in
+  `sdkconfig.defaults`). It is a public certificate, identified by its SHA-256
+  fingerprint `EB:D4:10:40:...:1C:99`, and it **expires on 2028-01-28**, after
+  which this workaround stops helping. OpenAI's CDN can also change its
+  certificate authority at any time; if the error comes back, compare the chain
+  with `openssl s_client -showcerts -connect api.openai.com:443`.
 - Server events other than the ones handled are logged by name only.
 - Sessions last at most 60 minutes.
 
@@ -622,9 +679,14 @@ written to the `model` partition, and make sure `partitions.csv` is used
 (`CONFIG_PARTITION_TABLE_CUSTOM=y`).
 
 **Realtime API: `error` event or immediate disconnect** – A 401 or
-`invalid_api_key` means the key in `main/openai_credentials.h` is wrong or
-missing credit. An error mentioning the model means `REALTIME_MODEL` is no longer
+`invalid_api_key` means the provisioned key is wrong or the account has no
+credit; provision it again. An error mentioning the model means `REALTIME_MODEL` is no longer
 valid; update it from the OpenAI docs. The error message and code are logged.
+
+**Realtime API: `esp-x509-crt-bundle: Failed to verify certificate`** – The
+server's certificate chain is not covered by the bundle. See the "Extra root
+certificate" note in section 4.9. This is a TLS problem, not a Wi-Fi or API key
+problem.
 
 **Serial port busy** – Close any other terminal or application using the port
 before running `idf.py monitor` again.
