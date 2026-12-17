@@ -566,7 +566,7 @@ To check what a board holds without printing the key:
 ```bash
 tools/provision.sh <port> --check
 # Partition: "creds" found (offset and size: 0x190000 0x6000)
-# Key:       stored (164 chars, ends with ...PbEA)
+# Key:       stored (51 chars, ends with ...wxyz)
 ```
 
 `--check` reads the partition table and the `creds` partition from the board and
@@ -575,7 +575,7 @@ partition is missing from the board (flash the firmware first) or holds no key.
 
 At boot the log shows where the key came from and its last 4 characters (to tell
 keys apart), for example
-`API key loaded from "creds" partition (164 chars, ends with ...wxyz)`. The
+`API key loaded from "creds" partition (51 chars, ends with ...wxyz)`. The
 full key is never logged. The firmware wipes its own copies of the key after
 handing it to the WebSocket client.
 
