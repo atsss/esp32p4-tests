@@ -104,6 +104,7 @@ static const char *TAG = "VOICE";
 
 /* 1: do not connect; play a noise burst and report how much echo the AEC removes. */
 #define AEC_SELFTEST       0
+#define WIFI_LOG_PERIOD_S  30      /* log the Wi-Fi signal strength this often (0 = only on WebSocket events) */
 #define AEC_STATS          1       /* log echo statistics once a second while the speaker is playing */
 
 #define SAMPLE_RATE        16000   /* board side */
@@ -548,7 +549,7 @@ static void upload_task(void *arg)
         }
         memcpy(msg + sizeof(prefix) - 1 + b64_len, suffix, sizeof(suffix));   /* includes the NUL */
         esp_websocket_client_send_text(s_client, msg, sizeof(prefix) - 1 + b64_len + sizeof(suffix) - 1,
-                                       pdMS_TO_TICKS(1000));
+                                       pdMS_TO_TICKS(5000));
     }
 }
 
@@ -677,6 +678,17 @@ static void handle_server_event(const char *json)
 static char *s_msg;
 static int s_msg_len;
 
+/* Wi-Fi link quality: helps tell a weak signal from a server-side drop. */
+static void log_wifi(const char *why)
+{
+    wifi_ap_record_t ap;
+    if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+        ESP_LOGI(TAG, "Wi-Fi (%s): RSSI %d dBm, channel %d", why, ap.rssi, ap.primary);
+    } else {
+        ESP_LOGW(TAG, "Wi-Fi (%s): not associated", why);
+    }
+}
+
 static void ws_event(void *arg, esp_event_base_t base, int32_t id, void *event_data)
 {
     esp_websocket_event_data_t *ev = event_data;
@@ -684,9 +696,11 @@ static void ws_event(void *arg, esp_event_base_t base, int32_t id, void *event_d
     switch (id) {
     case WEBSOCKET_EVENT_CONNECTED:
         ESP_LOGI(TAG, "WebSocket connected");
+        log_wifi("connected");
         break;
     case WEBSOCKET_EVENT_DISCONNECTED:
         ESP_LOGW(TAG, "WebSocket disconnected");
+        log_wifi("disconnected");
         s_session_ready = false;
         post(EV_DISCONNECTED);
         break;
@@ -719,6 +733,7 @@ static void ws_event(void *arg, esp_event_base_t base, int32_t id, void *event_d
         break;
     case WEBSOCKET_EVENT_ERROR:
         ESP_LOGE(TAG, "WebSocket error (see the lines above for the cause)");
+        log_wifi("error");
         break;
     default:
         break;
@@ -934,7 +949,7 @@ void app_main(void)
         .buffer_size = 4096,
         .task_stack = 8192,
         .reconnect_timeout_ms = 3000,
-        .network_timeout_ms = 10000,
+        .network_timeout_ms = 30000,
         .ping_interval_sec = 20,
     };
     s_client = esp_websocket_client_init(&ws_cfg);
@@ -948,6 +963,7 @@ void app_main(void)
     ESP_ERROR_CHECK(esp_websocket_client_start(s_client));
 
     int64_t last_stats_us = 0;
+    int64_t last_wifi_us = 0;
     while (true) {
         app_event_t ev;
         if (xQueueReceive(s_queue, &ev, pdMS_TO_TICKS(200)) == pdTRUE) {
@@ -1006,6 +1022,13 @@ void app_main(void)
                          CONVERSATION_LIMIT_S);
             }
         }
+
+#if WIFI_LOG_PERIOD_S > 0
+        if (esp_timer_get_time() - last_wifi_us > (int64_t)WIFI_LOG_PERIOD_S * 1000 * 1000) {
+            last_wifi_us = esp_timer_get_time();
+            log_wifi("periodic");
+        }
+#endif
 
 #if AEC_STATS
         if (esp_timer_get_time() - last_stats_us > 1000 * 1000) {
