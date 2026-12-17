@@ -549,7 +549,7 @@ static void upload_task(void *arg)
         }
         memcpy(msg + sizeof(prefix) - 1 + b64_len, suffix, sizeof(suffix));   /* includes the NUL */
         esp_websocket_client_send_text(s_client, msg, sizeof(prefix) - 1 + b64_len + sizeof(suffix) - 1,
-                                       pdMS_TO_TICKS(1000));
+                                       pdMS_TO_TICKS(5000));
     }
 }
 

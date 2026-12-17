@@ -848,5 +848,19 @@ server's certificate chain is not covered by the bundle. See the "Extra root
 certificate" note in section 4.9. This is a TLS problem, not a Wi-Fi or API key
 problem.
 
+**Realtime API: `transport_poll_write(0)` / `esp_transport_write() returned 0`, then a reconnect** –
+The WebSocket could not write for a while (the socket stayed "not writable"), so
+the client dropped the session and reconnected after 3 s; the conversation context
+is lost. It is not caused by a weak signal (the `Wi-Fi (error): RSSI ...` line
+shows the signal strength at that moment). The cause: the ESP-IDF default TCP send
+buffer and window are 5760 bytes, but one `input_audio_buffer.append` message is
+about 6.4 KB, so every upload has to wait for ACKs and a short delay makes the
+write time out. `voice_assistant` sets `CONFIG_LWIP_TCP_SND_BUF_DEFAULT=32768`,
+`CONFIG_LWIP_TCP_WND_DEFAULT=32768` and `CONFIG_LWIP_TCP_RECVMBOX_SIZE=16` in
+`sdkconfig.defaults` (an existing `sdkconfig` keeps its old values: change them
+there or delete it) and gives the upload `send_text` call a 5 s timeout. The same
+defaults apply to `realtime_api_audio`; copy the settings if you see this error
+there.
+
 **Serial port busy** – Close any other terminal or application using the port
 before running `idf.py monitor` again.

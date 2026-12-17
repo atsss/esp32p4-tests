@@ -18,3 +18,10 @@ CONFIG_SPIRAM_USE_MALLOC=y
 
 # Wake word model packed into the "model" partition: "Hi,ESP" (WakeNet9)
 CONFIG_SR_WN_WN9_HIESP=y
+
+# The default TCP send buffer/window (5760 B) is smaller than one audio upload
+# message (~6.4 KB), so a short Wi-Fi hiccup stalls the upload and the
+# WebSocket write times out. Use bigger buffers.
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=32768
+CONFIG_LWIP_TCP_WND_DEFAULT=32768
+CONFIG_LWIP_TCP_RECVMBOX_SIZE=16
