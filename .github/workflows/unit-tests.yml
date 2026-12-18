@@ -3,11 +3,13 @@ on:
   pull_request:
     paths:
       - 'voice_timer/**'
+      - 'voice_assistant_vision/**'
       - '.github/workflows/unit-tests.yml'
   push:
     branches: [ main ]
     paths:
       - 'voice_timer/**'
+      - 'voice_assistant_vision/**'
       - '.github/workflows/unit-tests.yml'
 jobs:
   voice-timer-unit-tests:
@@ -28,3 +30,22 @@ jobs:
 
       - name: Run unit tests
         run: docker run --rm -v "$PWD":/workspace voice-timer-tests:ci
+
+  voice-assistant-vision-unit-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build test image
+        uses: docker/build-push-action@v6
+        with:
+          context: voice_assistant_vision/test
+          tags: voice-assistant-vision-tests:ci
+          load: true
+          cache-from: type=gha,scope=vision
+          cache-to: type=gha,mode=max,scope=vision
+
+      - name: Run unit tests
+        run: docker run --rm -v "$PWD":/workspace voice-assistant-vision-tests:ci
