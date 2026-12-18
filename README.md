@@ -31,6 +31,7 @@ ESP-IDF includes FreeRTOS, so it does not need to be installed separately.
 | `realtime_api_audio/` | Voice conversation with the OpenAI Realtime API: mic audio up, spoken reply through the speaker |
 | `voice_assistant/` | The final assistant: wake word "Hi, ESP" + Realtime API conversation + echo cancellation (barge-in over the speaker) |
 | `camera_capture/` | Brings up the SC2336 MIPI-CSI camera, captures one 1280x720 RGB565 frame and dumps a downscaled copy over serial (camera step 1) |
+| `camera_jpeg/` | Captures a frame, downscales it with the PPA and encodes it with the hardware JPEG encoder at several sizes and qualities, saving the files to the SD card (camera step 2) |
 
 ## 1. Set Up the Development Environment
 
@@ -844,6 +845,68 @@ python3 -I tools/frame_to_ppm.py /tmp/monitor.log /tmp/frame.ppm
 Run the script from the `camera_capture` directory. `idf.py monitor` needs a
 terminal; if you cannot use it, any serial reader that saves the output to a file
 works.
+
+### 4.13 Run `camera_jpeg`
+
+`camera_jpeg` is step 2 of the camera roadmap (issue #20). It captures one 1280x720
+RGB565 frame from the SC2336 (same camera setup as `camera_capture`, with 30 warm-up
+frames so auto exposure can settle), downscales it with the PPA, and encodes it with
+the hardware JPEG encoder at 4 sizes x 3 qualities. It logs the size of each result
+and saves every JPEG to the SD card, to find a size that keeps the upload to the
+Realtime API (step 3) small.
+
+- **Sizes.** The PPA scales in steps of 1/16 and the output is a multiple of 16 in both
+  directions (the JPEG MCU size), cropping the source a little if needed: 1280x720,
+  960x528, 640x352 and 320x176. Qualities are 60, 80 and 90, with YUV420 subsampling.
+- **SD card.** Files are written to `/sdcard/cam_<width>x<height>_q<quality>.jpg`
+  (FAT32 card, same slot setup as `audio_record_file`). Without a card the results
+  are only logged. The card is unmounted at the end, so it is safe to remove after
+  `Done`.
+- **Serial dump.** The 640x352 q80 file is also printed as base64 between `JPEG_BEGIN`
+  and `JPEG_END`, so you can check the output without a card reader.
+- **Needs PSRAM.** The frame (1.8 MB), the scaled copy and the JPEG buffer (1 MB) are
+  in PSRAM.
+
+```bash
+cd camera_jpeg
+idf.py set-target esp32p4
+idf.py -p <port> flash monitor
+```
+
+Result from the test board (`jpeg bytes` is the file size; base64 adds about 33%, which
+is what goes into the API request):
+
+```text
+size      quality  jpeg bytes  base64 bytes  scale ms  encode ms
+1280x720   60       33409       44548         35        9
+1280x720   80       57633       76844         35        8
+1280x720   90       106390      141856        35        8
+960x528   60       19688       26252         25        5
+960x528   80       33214       44288         25        4
+960x528   90       59189       78920         25        4
+640x352   60       9990        13320         17        2
+640x352   80       16007       21344         17        2
+640x352   90       28319       37760         17        2
+320x176   60       3624        4832          12        1
+320x176   80       5329        7108          12        0
+320x176   90       8679        11572         12        0
+```
+
+The sizes depend on the scene (a detailed picture compresses worse). Scaling takes
+12-35 ms and encoding under 10 ms, so the image preparation is small next to the
+capture warm-up (about 1 s) and the network upload. 640x352 at q80 (about 21 KB of
+base64) and 960x528 at q80 (about 44 KB) fit the 30-100 KB target in the issue.
+
+#### Viewing a JPEG
+
+Open the files from the SD card on a PC, or extract the serial dump. Save the monitor
+output to a file and convert (no third-party packages needed; run it from the
+`camera_jpeg` directory):
+
+```bash
+idf.py -p <port> monitor | tee /tmp/monitor.log     # stop with Ctrl+] after "Done"
+python3 -I tools/jpeg_from_log.py /tmp/monitor.log /tmp/cam.jpg
+```
 
 ## 5. Host Unit Tests (no board needed)
 
