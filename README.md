@@ -35,6 +35,7 @@ ESP-IDF includes FreeRTOS, so it does not need to be installed separately.
 | `realtime_api_image/` | Captures a camera picture, sends it to the OpenAI Realtime API with a question, and logs the text answer, timings and token usage (camera step 3) |
 | `camera_voice_oneshot/` | Press the BOOT button, ask a spoken question about what the camera sees, and hear the answer (camera step 4) |
 | `voice_assistant_vision/` | Say "Hi, ESP", then ask about what the camera sees; a fresh picture is taken with every question (camera step 5, with host unit tests) |
+| `camera_tool_call/` | Say "Hi, ESP"; the model calls `camera__look` only when a question is about the view, and the timer tools when asked (camera step 6, with host unit tests) |
 
 ## 1. Set Up the Development Environment
 
@@ -1297,9 +1298,81 @@ Notes:
   tested: the idle timeout and the 180 s limit on the final firmware, long conversations, and
   noisy rooms.
 
+### 4.17 Run `camera_tool_call`
+
+`camera_tool_call` is step 6 of the camera roadmap (issue #20). In `voice_assistant_vision`
+(section 4.16) a picture is taken with every question and the instructions tell the model to
+ignore it when it is not needed. Here the model **decides** instead: the camera and the timer
+are declared as function tools in `session.update`, and a picture is taken and uploaded only
+when the model calls the camera tool.
+
+| Tool | What it does |
+|---|---|
+| `timer__set {duration_sec}` | Start (or restart) a countdown; an alarm rings when it ends (from `voice_timer`, section 4.11) |
+| `timer__stop` | Cancel the timer or silence the alarm |
+| `camera__look` | Take a new picture and add it to the conversation |
+
+```text
+"What can you see?"   -> response.done: function_call camera__look()
+                         app: newest camera frame -> PPA -> JPEG (about 85 ms)
+                              conversation.item.delete (previous picture)
+                              conversation.item.create (picture, id cam_N)
+                              conversation.item.create (function_call_output: "picture added")
+                              response.create                      -> the model answers from the picture
+"Weather in Tokyo?"   -> the model answers directly: no tool call, no picture
+"Timer for 10 s"      -> timer__set {duration_sec: 10}
+```
+
+- **The skill layer** (`skill.c`, one `skill_t` per skill; each action becomes the tool
+  `skill__action`) is the one of `voice_timer`. The camera is the skill `camera` with the
+  action `look` (so the tool is `camera__look`, not `look`). `look_skill.c` only deals with
+  the tool result; taking and uploading the picture is passed in as a function
+  (`look_ops_t`), so it is tested on the host without a camera.
+- **Only one picture is kept** in the conversation: the previous one is deleted before the
+  new one is uploaded, as in section 4.16. A failed capture or upload is reported to the model
+  in the tool result, which then says that it cannot see.
+- **The model decides**, so a borderline question may go either way; the wording is in
+  `INSTRUCTIONS` and in the tool description in `main/look_skill.c`.
+- **Camera lifetime.** The camera streams from the wake word until the idle timeout so that
+  `camera__look` returns a frame in milliseconds; nothing is uploaded unless the tool is
+  called. Streaming from the wake word is a choice; starting the camera only on a tool call
+  would add the 1 s auto exposure warm-up to the answer.
+- **Not included** compared with `voice_assistant_vision`: the SD card history.
+- **Setup** is the same as in sections 4.9 and 4.16 (Wi-Fi in `main/wifi_credentials.h`, API
+  key with `tools/provision.sh`, a PSRAM board with the SC2336 camera). The BOOT button stops
+  the alarm.
+
+```bash
+cd camera_tool_call
+cp main/wifi_credentials.h.example main/wifi_credentials.h      # edit it (skip if it exists)
+idf.py set-target esp32p4
+idf.py -p <port> flash
+tools/provision.sh <port> --check                               # is a key stored?
+idf.py -p <port> monitor
+```
+
+Try: "Hi, ESP" then "What can you see?", then show something else and ask "What is that?",
+then "What's the weather in Tokyo?" (no camera), then "Set a timer for ten seconds".
+In the log, a view question shows `<- function_call camera__look({})`, a
+`Picture cam_N is in the conversation` line and `camera__look -> ok`.
+
+**Host unit tests** (27, `camera_tool_call/test/run-tests.sh`, section 5): the tool list
+(three tools, names, empty schema for tools without arguments), dispatch and error cases, the
+timer skill, and the camera skill with a fake camera (success, camera not running, failure,
+no camera at all, every call takes a new picture).
+
+Notes:
+
+- **What was tested.** On the test board (v1.6): view questions call the camera tool and are
+  answered from the new picture, other questions do not, and the timer works. Not tested: a
+  long conversation, several tool calls in one response, and a reply interrupted while a
+  picture is being taken.
+- **Latency.** A view question now needs one more round trip (tool call, picture, answer)
+  than in section 4.16. The cost is saved for questions that are not about the view.
+
 ## 5. Host Unit Tests (no board needed)
 
-The hardware-independent logic of `voice_timer` and `voice_assistant_vision` has GoogleTest unit tests that run on a normal computer, with no ESP-IDF and no board. This works on Linux and on macOS (including Apple Silicon), so you can develop and check changes without being able to flash. CI runs the same tests on every pull request.
+The hardware-independent logic of `voice_timer`, `voice_assistant_vision` and `camera_tool_call` has GoogleTest unit tests that run on a normal computer, with no ESP-IDF and no board. This works on Linux and on macOS (including Apple Silicon), so you can develop and check changes without being able to flash. CI runs the same tests on every pull request.
 
 Run with Docker (from the repo root):
 
@@ -1314,7 +1387,7 @@ Or natively (needs `cmake` and a C/C++ compiler; on macOS: `xcode-select --insta
 voice_timer/test/run-tests.sh
 ```
 
-`voice_assistant_vision` is the same with `voice_assistant_vision/test` (image name `voice-assistant-vision-tests`).
+`voice_assistant_vision` is the same with `voice_assistant_vision/test` (image name `voice-assistant-vision-tests`), and `camera_tool_call` with `camera_tool_call/test` (image name `camera-tool-call-tests`).
 
 See [`voice_timer/test/README.md`](voice_timer/test/README.md) for how the stubs and fakes work and how to add tests.
 
