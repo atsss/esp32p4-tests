@@ -1,0 +1,9 @@
+# Name,   Type, SubType, Offset,   Size, Flags
+nvs,      data, nvs,     0x9000,   0x6000,
+phy_init, data, phy,     0xf000,   0x1000,
+# Per-device secrets (the OpenAI API key), written separately from the firmware by
+# tools/provision.sh. Kept at the same offset as in the other Realtime projects so
+# that a key provisioned for one of them is found here too. Read-only for the app.
+creds,    data, nvs,     0x190000, 0x6000, readonly
+# The app (camera + Wi-Fi + TLS) does not fit in 1.5 MB, so it starts after creds.
+factory,  app,  factory, 0x1A0000, 3M,
