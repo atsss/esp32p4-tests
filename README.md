@@ -1233,10 +1233,45 @@ wake word waits until the camera has run this long so auto exposure settles),
 `IDLE_TIMEOUT_MS`, `CONVERSATION_LIMIT_S`, `WAKE_BEEP_MS`, `SPEAKER_VOLUME`, plus the
 `voice_assistant` settings of section 4.11.
 
+**Conversation history on the microSD card.** Put a FAT32 card in the board's slot before
+boot. Every turn is saved so the conversation quality can be investigated later:
+
+```text
+/sdcard/vision/s0001/            one folder per boot (s0002, ... never overwrites)
+    history.jsonl                one JSON line per turn
+    t0001/frame.jpg              the exact picture that was uploaded with the question
+    t0001/turn.json              the same line as in history.jsonl
+```
+
+```json
+{"session":1,"turn":3,"time":"2026-12-18T10:30:45Z","dir":"t0003","question":"What is that?",
+ "answer":"I see a leafy plant ...","status":"completed",
+ "picture":{"file":"frame.jpg","item_id":"cam_3","bytes":64837,"ready_ms":253},
+ "first_audio_ms":922,"usage":{"input":686,"image":323,"audio":80,"text":283,"output":284}}
+```
+
+- `status` is `completed`, `cancelled` (barge-in), `failed`, `disconnected` or `incomplete`;
+  a cancelled reply keeps the part of the answer that was received.
+- **Question text** comes from the server's input transcription (`TRANSCRIBE_MODEL`,
+  `gpt-4o-mini-transcribe`, language auto-detected), which is billed separately per audio
+  minute. It usually arrives after the answer starts, so a turn is written when both are
+  in (or 8 s after the reply if the text never comes; `question` is then `null`). The audio
+  of the question is not saved.
+- **Time** is UTC from SNTP over Wi-Fi; `time` is `null` if the clock was not set.
+- **No card, no problem.** If no usable card is found, a warning is logged and the
+  assistant works as before. A card is never formatted.
+- **Writes** go through a queue to a low-priority task, so a slow card does not disturb the
+  audio. The card is SDMMC slot 0 (4-bit), powered from on-chip LDO channel 4; it is mounted
+  before Wi-Fi starts because the Wi-Fi chip uses the other slot.
+- **Privacy.** The pictures and the question text stay on the card; the card is not erased
+  by the app, so delete old sessions yourself.
+- **Host tests.** The recorder (`main/turn_record.c`: matching questions, replies and
+  pictures, barge-in, the JSON and the paths) is pure C with 32 tests.
+
 **Host unit tests.** The turn logic (`main/vision_turn.c`: wake/idle/limit handling, when to
 take a picture, which picture to delete, when audio is buffered or sent) and the JSON builders
 (`main/image_message.c`: base64, `conversation.item.create/delete`, `response.create`) are
-pure C and have 46 GoogleTest tests that run without a board (section 5):
+pure C and have 46 GoogleTest tests (78 with the history recorder below) that run without a board (section 5):
 
 ```bash
 voice_assistant_vision/test/run-tests.sh

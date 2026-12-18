@@ -33,9 +33,11 @@ set(MAIN_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../main)
 add_executable(voice_assistant_vision_tests
     test_image_message.cpp
     test_vision_turn.cpp
+    test_turn_record.cpp
     # Code under test (unmodified firmware sources)
     ${MAIN_DIR}/image_message.c
     ${MAIN_DIR}/vision_turn.c
+    ${MAIN_DIR}/turn_record.c
 )
 target_include_directories(voice_assistant_vision_tests PRIVATE ${MAIN_DIR} ${cjson_SOURCE_DIR})
 target_compile_options(voice_assistant_vision_tests PRIVATE -Wall -Wextra -Wno-unused-parameter)
