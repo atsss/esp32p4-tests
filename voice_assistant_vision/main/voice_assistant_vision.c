@@ -108,8 +108,12 @@ static const char *TAG = "VISION";
 #define VOICE              "marin"
 #define INSTRUCTIONS       "You are a friendly voice assistant running on a small microcontroller with a camera. " \
                            "With every spoken question the user asks, you also receive the current camera picture. " \
-                           "Questions are usually about what the camera sees right now, so answer from that most " \
-                           "recent picture. Speak English and keep every answer to one or two short sentences."
+                           "Use the picture only when the question is about what is in front of the camera: for " \
+                           "example 'what is that?', 'what can you see?', 'what is this?' or 'what is in front of " \
+                           "the door?'. In that case answer from the most recent picture. For every other question " \
+                           "or request, such as the weather, facts, translation, or practising a language, ignore " \
+                           "the picture completely and do not mention it or the camera. " \
+                           "Speak English and keep every answer to one or two short sentences."
 /* Used for one response when the camera failed, so the model does not describe an old picture. */
 #define NO_PICTURE_INSTRUCTIONS INSTRUCTIONS \
                            " The camera could not take a picture for this question. Tell the user briefly that you " \

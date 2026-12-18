@@ -1173,6 +1173,15 @@ no new question for 8 s: camera stops, back to waiting for "Hi, ESP"
   the test log the picture was in the conversation 127-253 ms after the end of the question.
   If the capture fails, the answer is still requested, with instructions to say that no
   picture is available.
+- **The picture is used only when the question is about the view.** A picture is uploaded
+  with every question, but `INSTRUCTIONS` tell the model to use it only for questions such as
+  "What is that?" or "What can you see?" and to ignore it, and not mention the camera, for
+  others ("What's the weather in Tokyo?", "Let's practice Japanese"). The model decides, so
+  a borderline question may go either way; edit `INSTRUCTIONS` to tune it. The picture is
+  still captured and uploaded each time; not capturing at all unless needed needs a `look()`
+  tool call (step 6).
+  Tested on the board with view questions (answered from the picture) and unrelated ones
+  (answered without mentioning the camera); borderline questions were not tried.
 - **Only the latest picture is kept.** The previous picture item is deleted before the new
   one is uploaded, so the input tokens do not grow with every picture (323 image tokens per
   picture at 960x528, see section 4.14). Item ids are `cam_1`, `cam_2`, ... and are never
