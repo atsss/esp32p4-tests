@@ -32,6 +32,7 @@ ESP-IDF includes FreeRTOS, so it does not need to be installed separately.
 | `voice_assistant/` | The final assistant: wake word "Hi, ESP" + Realtime API conversation + echo cancellation (barge-in over the speaker) |
 | `camera_capture/` | Brings up the SC2336 MIPI-CSI camera, captures one 1280x720 RGB565 frame and dumps a downscaled copy over serial (camera step 1) |
 | `camera_jpeg/` | Captures a frame, downscales it with the PPA and encodes it with the hardware JPEG encoder at several sizes and qualities, saving the files to the SD card (camera step 2) |
+| `realtime_api_image/` | Captures a camera picture, sends it to the OpenAI Realtime API with a question, and logs the text answer, timings and token usage (camera step 3) |
 
 ## 1. Set Up the Development Environment
 
@@ -907,6 +908,124 @@ output to a file and convert (no third-party packages needed; run it from the
 idf.py -p <port> monitor | tee /tmp/monitor.log     # stop with Ctrl+] after "Done"
 python3 -I tools/jpeg_from_log.py /tmp/monitor.log /tmp/cam.jpg
 ```
+
+### 4.14 Run `realtime_api_image`
+
+`realtime_api_image` is step 3 of the camera roadmap (issue #20). It combines
+`camera_jpeg` with `realtime_api_text`: it takes one picture with the SC2336, then asks
+the Realtime API "What can you see in this picture?" and logs the **text** answer (no
+audio yet). It is also the first check that the picture is good enough for the model.
+
+```text
+boot:    capture a frame -> PPA downscale -> hardware JPEG encode      (before Wi-Fi)
+server:  session.created
+client:  session.update           (output_modalities: ["text"])
+server:  session.updated
+client:  conversation.item.create (one user message: input_text + input_image)
+client:  response.create
+server:  response.output_text.delta ... -> response.done (with token usage)
+```
+
+- **Picture format.** The JPEG is sent as a base64 data URL in an `input_image` content
+  part: `"image_url": "data:image/jpeg;base64,..."`. The whole request is one WebSocket
+  text message of about 1.33 x the JPEG size, built in PSRAM.
+- **Capture first.** The picture is taken at boot, before Wi-Fi and TLS start, and kept
+  in PSRAM until the session is ready. Capturing at the start of the user's turn is the
+  job of the next steps.
+- **Large uploads.** The default lwIP TCP send buffer (5760 B) is smaller than the request
+  and made WebSocket writes time out in `voice_assistant` (#14), so
+  `sdkconfig.defaults` raises the send buffer and window to 32 KB. The log shows the
+  upload size and time, and `FAILED` if the write did not finish.
+- **Serial dump.** The JPEG that was sent is also printed as base64 between `JPEG_BEGIN`
+  and `JPEG_END` (`DUMP_JPEG`), so you can compare it with the answer.
+- **Credentials.** Same as `realtime_api_text` (section 4.9): Wi-Fi in
+  `main/wifi_credentials.h`, the API key in the `creds` partition via
+  `tools/provision.sh`. The partition layout keeps `creds` at the same offset, so a key
+  already provisioned for one of the other Realtime projects is found here too. The app
+  starts after `creds` (it does not fit in 1.5 MB).
+
+```bash
+cd realtime_api_image
+cp main/wifi_credentials.h.example main/wifi_credentials.h      # edit it (skip if it exists)
+idf.py set-target esp32p4
+idf.py -p <port> flash
+tools/provision.sh <port> --check                               # is a key stored?
+idf.py -p <port> monitor
+```
+
+Expected log (960x528, q80):
+
+```text
+I (...) REALTIME_IMAGE: Picture: 960x528 JPEG q80, 67600 bytes (capture 1112 ms, scale + encode 21 ms)
+I (...) REALTIME_IMAGE: WebSocket connected
+I (...) REALTIME_IMAGE: user asks: What can you see in this picture? Answer in one or two short sentences.
+I (...) REALTIME_IMAGE: -> conversation.item.create (90387 bytes, picture 67600 bytes JPEG)
+I (...) REALTIME_IMAGE: upload done: 90387 of 90387 bytes in 76 ms
+I (...) REALTIME_IMAGE: first text 1000 ms after the request was sent
+I (...) REALTIME_IMAGE: <- full reply: I see a dense cluster of green leaves with a few small red berries ...
+I (...) REALTIME_IMAGE: answer complete 1147 ms after the request was sent
+I (...) REALTIME_IMAGE: usage: input 396 (image 323, text 73), output 63 tokens
+```
+
+Settings (`#define`s at the top of `main/realtime_api_image.c`):
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `IMAGE_SCALE_N` | 12 | PPA scale in 1/16 steps of 1280x720: 16 = 1280x720, 12 = 960x528, 8 = 640x352, 4 = 320x176 |
+| `IMAGE_QUALITY` | 80 | JPEG quality (1-100) |
+| `WARMUP_FRAMES` | 30 | Frames skipped before the capture so auto exposure / white balance settle |
+| `USER_PROMPT` | "What can you see in this picture? ..." | The question |
+| `DUMP_JPEG` | 1 | Print the sent JPEG over serial |
+| `SEND_TIMEOUT_MS` | 15000 | WebSocket write timeout for the request |
+
+#### Which resolution to send
+
+The same scene (a leafy plant with a few small red berries, close to the camera), the
+same question and quality 80, one run per size on the test board:
+
+| Size | JPEG | Request | Upload | First text | Answer complete | Input tokens (image) |
+|---|---|---|---|---|---|---|
+| 640x352 | 37.5 KB | 50 KB | 87 ms | 787 ms | 1.04 s | 396 (323) |
+| 960x528 | 67.6 KB | 90 KB | 76 ms | 1000 ms | 1.15 s | 396 (323) |
+| 1280x720 | 107 KB | 143 KB | 112 ms | 985 ms | 1.42 s | 396 (323) |
+
+- **The token count was identical** (323 image tokens), so the API appears to scale the
+  picture itself, and a bigger picture did not cost more on the model side.
+- **Upload was never the problem.** Even the 143 KB request went out in about 0.1 s
+  without a write timeout.
+- **Latency** grew by about 0.1 s (960x528) to 0.4 s (1280x720) compared with 640x352.
+  This is one run per size, so part of that is normal variation.
+- **The answers were equivalent**: all three named the green leaves and the small red
+  berries. At 1280x720 the answer was a little less sure ("reddish berries or buds"). The
+  frames differ slightly between runs, so do not read much into the wording.
+- **Default: 960x528.** It keeps more detail than 640x352 for small objects, at the same
+  token cost and only a little more latency, and 1280x720 showed no gain here.
+
+This is a close-up scene, which is easy. It does not show whether small or distant
+objects are lost at 640x352, which matters for "the object in front of the door"
+questions. Compare the sizes again on such a scene before settling on a resolution.
+
+#### Viewing the picture that was sent
+
+```bash
+idf.py -p <port> monitor | tee /tmp/monitor.log     # stop with Ctrl+] after "Done"
+python3 -I tools/jpeg_from_log.py /tmp/monitor.log /tmp/sent.jpg
+```
+
+Run it from the `realtime_api_image` directory (no third-party packages needed).
+
+Notes:
+
+- **Cost:** the Realtime API is billed per use. The image costs about 323 input tokens
+  here, and the program asks one question per boot. The connection then stays open until
+  you reset the board.
+- **Privacy:** the picture leaves the device and goes to OpenAI. It is taken once per
+  boot and only on this explicit run, never continuously.
+- **Model name:** `REALTIME_MODEL` (`gpt-realtime-2.1`) accepted image input in these
+  tests. Model names change; check the OpenAI docs if the server rejects it.
+- Incoming events over 48 KB are dropped (`MAX_EVENT_BYTES`), as in `realtime_api_text`.
+  The server's `conversation.item.added/done` events for the image message did not hit
+  that limit at any of the three sizes.
 
 ## 5. Host Unit Tests (no board needed)
 
