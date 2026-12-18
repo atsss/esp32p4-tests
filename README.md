@@ -34,6 +34,7 @@ ESP-IDF includes FreeRTOS, so it does not need to be installed separately.
 | `camera_jpeg/` | Captures a frame, downscales it with the PPA and encodes it with the hardware JPEG encoder at several sizes and qualities, saving the files to the SD card (camera step 2) |
 | `realtime_api_image/` | Captures a camera picture, sends it to the OpenAI Realtime API with a question, and logs the text answer, timings and token usage (camera step 3) |
 | `camera_voice_oneshot/` | Press the BOOT button, ask a spoken question about what the camera sees, and hear the answer (camera step 4) |
+| `voice_assistant_vision/` | Say "Hi, ESP", then ask about what the camera sees; a fresh picture is taken with every question (camera step 5, with host unit tests) |
 
 ## 1. Set Up the Development Environment
 
@@ -1148,9 +1149,113 @@ Notes:
   the spoken answer and the return to idle. Not tested: a second turn in the same session,
   the no-speech timeout and the 60 s limit, and a harder scene (a small or distant object).
 
+### 4.16 Run `voice_assistant_vision`
+
+`voice_assistant_vision` is step 5 of the camera roadmap (issue #20). It is `voice_assistant`
+(section 4.11: wake word "Hi, ESP", echo cancellation, barge-in, follow-up questions without
+repeating the wake word) plus the camera of `camera_voice_oneshot` (section 4.15):
+**say "Hi, ESP", ask about what the camera sees, and hear the answer.** A fresh picture is
+taken with **every question**, not once per wake word.
+
+```text
+"Hi, ESP":       beep, camera starts streaming (the newest frame is always at hand)
+you ask:         mic 24 kHz PCM16 -> input_audio_buffer.append   --->  OpenAI (server VAD)
+speech stopped:  newest frame -> PPA downscale -> JPEG (about 85 ms)
+                 -> conversation.item.delete (previous picture)
+                 -> conversation.item.create (new picture, id cam_N)
+                 -> response.create                                 --->  OpenAI
+answer:          speaker <- 24 kHz PCM16 <- response.output_audio.delta <-  OpenAI
+no new question for 8 s: camera stops, back to waiting for "Hi, ESP"
+```
+
+- **Picture per question.** The server VAD runs with `create_response: false`; the app
+  takes the picture when `speech_stopped` arrives and only then sends `response.create`. In
+  the test log the picture was in the conversation 127-253 ms after the end of the question.
+  If the capture fails, the answer is still requested, with instructions to say that no
+  picture is available.
+- **Only the latest picture is kept.** The previous picture item is deleted before the new
+  one is uploaded, so the input tokens do not grow with every picture (323 image tokens per
+  picture at 960x528, see section 4.14). Item ids are `cam_1`, `cam_2`, ... and are never
+  reused.
+- **Camera streams only during a conversation.** From the wake word until the idle timeout
+  (`IDLE_TIMEOUT_MS`, 8 s) or `CONVERSATION_LIMIT_S` (180 s) a task keeps the newest frame, so
+  the picture is a memory copy instead of a 1.1 s warm-up. Nothing is captured or uploaded
+  while waiting for the wake word.
+- **Shared I2C bus.** As in section 4.15, the codec and the camera share GPIO7/GPIO8; the app
+  creates the bus once and hands it to `esp_video`.
+- **Speaker volume.** `SPEAKER_VOLUME` is 70 (the `voice_assistant` value, 90, made the
+  assistant interrupt itself with its own echo in the first test).
+- **Needs** the same Wi-Fi, API key (`creds` partition, `tools/provision.sh`) and PSRAM as
+  sections 4.9 and 4.11. The partition table is the one of `voice_assistant` (5 MB model
+  partition).
+
+```bash
+cd voice_assistant_vision
+cp main/wifi_credentials.h.example main/wifi_credentials.h      # edit it (skip if it exists)
+idf.py set-target esp32p4
+idf.py -p <port> flash
+tools/provision.sh <port> --check                               # is a key stored?
+idf.py -p <port> monitor
+```
+
+Wait for `Ready. Say "Hi, ESP" ...`, point the camera at something, say "Hi, ESP", wait for the
+beep and ask "What can you see now?". Then, without the wake word, show something else and ask
+again.
+
+Expected log of two questions (excerpt from the test board):
+
+```text
+I (...) VISION: <- speech started
+I (...) VISION: <- speech stopped
+I (...) PICTURE: Picture: 960x528 JPEG q80, 48505 bytes (capture 54 ms, scale + encode 31 ms)
+I (...) VISION: -> conversation.item.delete (previous picture) (53 bytes): sent in 2 ms
+I (...) VISION: -> conversation.item.create (picture) (64837 bytes): sent in 120 ms
+I (...) VISION: Picture is in the conversation 253 ms after the end of your question
+I (...) VISION: -> response.create
+I (...) VISION: <- response.created
+I see a leafy plant with glossy green leaves ...        <- transcript of the spoken reply
+I (...) VISION: <- response.done (status: completed)
+I (...) VISION: usage: input 686 (image 323, audio 80, text 283), output 284 tokens
+```
+
+Settings (`#define`s at the top of `main/voice_assistant_vision.c`): `IMAGE_SCALE_N`,
+`IMAGE_QUALITY` (12, 80, section 4.14), `CAMERA_WARMUP_MS` (1000: the first picture after the
+wake word waits until the camera has run this long so auto exposure settles),
+`IDLE_TIMEOUT_MS`, `CONVERSATION_LIMIT_S`, `WAKE_BEEP_MS`, `SPEAKER_VOLUME`, plus the
+`voice_assistant` settings of section 4.11.
+
+**Host unit tests.** The turn logic (`main/vision_turn.c`: wake/idle/limit handling, when to
+take a picture, which picture to delete, when audio is buffered or sent) and the JSON builders
+(`main/image_message.c`: base64, `conversation.item.create/delete`, `response.create`) are
+pure C and have 46 GoogleTest tests that run without a board (section 5):
+
+```bash
+voice_assistant_vision/test/run-tests.sh
+```
+
+Notes:
+
+- **Log noise from the camera.** While the camera streams you may see
+  `ISP_GAMMA: ... invalid argument: pts->pt[15].x` / `failed to set GAMMA`. The ISP pipeline
+  controller picks a gamma curve from the sensor tuning file by scene brightness, and one
+  entry of the SC2336 default file (the bright-scene one) is rejected by the ISP driver
+  (segment widths must be powers of two). The previous curve stays in use; it is harmless and
+  was left as is.
+- **Interruptions.** A reply can still be cancelled by `speech started` (barge-in); in the
+  test it was not clear whether that was the user or echo. With AEC the residual after
+  cancellation was 130-340 (RMS) while the reply played.
+- **USB resets while logging.** During testing the board several times re-enumerated or
+  dropped into ROM download mode when a script was reading the serial port (the cause was not
+  found; a script that toggled RTS to reset the board is the suspect). Pressing RESET gets
+  back to normal mode.
+- **What was tested.** On the test board (v1.6): wake word, a picture per question, picture
+  swap between questions, answers about the current picture, no server `error` events. Not
+  tested: the idle timeout and the 180 s limit on the final firmware, long conversations, and
+  noisy rooms.
+
 ## 5. Host Unit Tests (no board needed)
 
-The hardware-independent logic of `voice_timer` has GoogleTest unit tests that run on a normal computer, with no ESP-IDF and no board. This works on Linux and on macOS (including Apple Silicon), so you can develop and check changes without being able to flash. CI runs the same tests on every pull request.
+The hardware-independent logic of `voice_timer` and `voice_assistant_vision` has GoogleTest unit tests that run on a normal computer, with no ESP-IDF and no board. This works on Linux and on macOS (including Apple Silicon), so you can develop and check changes without being able to flash. CI runs the same tests on every pull request.
 
 Run with Docker (from the repo root):
 
@@ -1164,6 +1269,8 @@ Or natively (needs `cmake` and a C/C++ compiler; on macOS: `xcode-select --insta
 ```bash
 voice_timer/test/run-tests.sh
 ```
+
+`voice_assistant_vision` is the same with `voice_assistant_vision/test` (image name `voice-assistant-vision-tests`).
 
 See [`voice_timer/test/README.md`](voice_timer/test/README.md) for how the stubs and fakes work and how to add tests.
 
