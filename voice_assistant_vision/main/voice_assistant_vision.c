@@ -53,11 +53,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "cJSON.h"
 #include "driver/i2c_master.h"
 #include "driver/i2s_std.h"
 #include "esp_afe_config.h"
+#include "esp_netif_sntp.h"
 #include "esp_afe_sr_models.h"
 #include "esp_codec_dev.h"
 #include "esp_codec_dev_defaults.h"
@@ -74,6 +76,7 @@
 #include "freertos/event_groups.h"
 #include "freertos/idf_additions.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 #include "freertos/stream_buffer.h"
 #include "freertos/task.h"
 #include "mbedtls/base64.h"
@@ -85,6 +88,8 @@
 #include "camera.h"
 #include "image_message.h"
 #include "picture.h"
+#include "sd_log.h"
+#include "turn_record.h"
 #include "vision_turn.h"
 
 #if __has_include("wifi_credentials.h")
@@ -119,6 +124,7 @@ static const char *TAG = "VISION";
                            " The camera could not take a picture for this question. Tell the user briefly that you " \
                            "cannot see right now, and do not describe any earlier picture."
 
+#define TRANSCRIBE_MODEL   "gpt-4o-mini-transcribe"   /* writes the question text into the SD card history */
 #define FULL_DUPLEX        1       /* 1: keep listening while the reply plays (needs the echo cancellation) */
 #define WAKE_BEEP          1       /* 1: play a short beep when the wake word is heard */
 #define WAKE_BEEP_MS       300     /* microphone audio is not uploaded for this long after the wake word (the beep) */
@@ -374,6 +380,13 @@ static StreamBufferHandle_t s_up_buf;          /* 16 kHz mono PCM from the AFE, 
 /* Turn logic (vision_turn.c). Several tasks use it, so every call is inside the critical section. */
 static vt_t s_vt;
 static portMUX_TYPE s_vt_mux = portMUX_INITIALIZER_UNLOCKED;
+
+/* History of the conversation (question, answer, picture), written to the SD card. */
+static tr_t s_tr;
+static SemaphoreHandle_t s_tr_lock;
+static char s_stop_item_id[TR_ID_MAX];   /* item id of the question that just ended */
+#define TR_LOCK()   xSemaphoreTake(s_tr_lock, portMAX_DELAY)
+#define TR_UNLOCK() xSemaphoreGive(s_tr_lock)
 static volatile bool s_playing;                /* the playback task is outputting audio */
 static volatile bool s_responding;             /* the server is generating a response */
 static volatile bool s_response_done = true;   /* all audio of the current response has arrived */
@@ -682,6 +695,9 @@ static void handle_server_event(const char *json)
             strlcpy(s_item_id, item->valuestring, sizeof(s_item_id));
         }
         if (cJSON_IsString(delta)) {
+            TR_LOCK();
+            tr_on_first_audio(&s_tr, now_ms());
+            TR_UNLOCK();
             handle_audio_delta(delta->valuestring, strlen(delta->valuestring));
         }
     } else if (strcmp(type, "response.output_audio_transcript.delta") == 0) {
@@ -689,6 +705,9 @@ static void handle_server_event(const char *json)
         if (cJSON_IsString(delta)) {
             printf("%s", delta->valuestring);
             fflush(stdout);
+            TR_LOCK();
+            tr_on_answer_delta(&s_tr, delta->valuestring);
+            TR_UNLOCK();
         }
     } else if (strcmp(type, "response.output_audio_transcript.done") == 0) {
         printf("\n");
@@ -703,11 +722,16 @@ static void handle_server_event(const char *json)
         post(EV_SPEECH_STARTED);
     } else if (strcmp(type, "input_audio_buffer.speech_stopped") == 0) {
         ESP_LOGI(TAG, "<- speech stopped");
+        const cJSON *stop_item = cJSON_GetObjectItemCaseSensitive(root, "item_id");
+        strlcpy(s_stop_item_id, cJSON_IsString(stop_item) ? stop_item->valuestring : "", sizeof(s_stop_item_id));
         s_user_speaking = false;
         touch_activity();
         post(EV_SPEECH_STOPPED);   /* the app takes the picture, then asks for the answer */
     } else if (strcmp(type, "response.created") == 0) {
         ESP_LOGI(TAG, "<- response.created");
+        TR_LOCK();
+        tr_on_response_created(&s_tr);
+        TR_UNLOCK();
         s_responding = true;
         s_response_done = false;
         s_played_samples = 0;
@@ -719,6 +743,7 @@ static void handle_server_event(const char *json)
         ESP_LOGI(TAG, "<- response.done (status: %s)",
                  cJSON_IsString(status) ? status->valuestring : "?");
         const cJSON *usage = resp ? cJSON_GetObjectItemCaseSensitive(resp, "usage") : NULL;
+        tr_usage_t tu = { -1, -1, -1, -1, -1 };
         if (usage) {
             const cJSON *in_tok = cJSON_GetObjectItemCaseSensitive(usage, "input_tokens");
             const cJSON *out_tok = cJSON_GetObjectItemCaseSensitive(usage, "output_tokens");
@@ -732,10 +757,30 @@ static void handle_server_event(const char *json)
                      cJSON_IsNumber(aud_tok) ? aud_tok->valueint : -1,
                      cJSON_IsNumber(txt_tok) ? txt_tok->valueint : -1,
                      cJSON_IsNumber(out_tok) ? out_tok->valueint : -1);
+            tu = (tr_usage_t){ cJSON_IsNumber(in_tok) ? in_tok->valueint : -1,
+                               cJSON_IsNumber(img_tok) ? img_tok->valueint : -1,
+                               cJSON_IsNumber(aud_tok) ? aud_tok->valueint : -1,
+                               cJSON_IsNumber(txt_tok) ? txt_tok->valueint : -1,
+                               cJSON_IsNumber(out_tok) ? out_tok->valueint : -1 };
         }
+        TR_LOCK();
+        tr_on_response_done(&s_tr, cJSON_IsString(status) ? status->valuestring : "unknown", &tu, now_ms());
+        TR_UNLOCK();
         s_responding = false;
         s_response_done = true;
         touch_activity();
+    } else if (strcmp(type, "conversation.item.input_audio_transcription.completed") == 0 ||
+               strcmp(type, "conversation.item.input_audio_transcription.failed") == 0) {
+        bool failed = strstr(type, ".failed") != NULL;
+        const cJSON *item = cJSON_GetObjectItemCaseSensitive(root, "item_id");
+        const cJSON *text = cJSON_GetObjectItemCaseSensitive(root, "transcript");
+        if (cJSON_IsString(item)) {
+            const char *q = (!failed && cJSON_IsString(text)) ? text->valuestring : NULL;
+            ESP_LOGI(TAG, "<- question text: %s", q ? q : "(transcription failed)");
+            TR_LOCK();
+            tr_on_question(&s_tr, item->valuestring, q);
+            TR_UNLOCK();
+        }
     } else if (strcmp(type, "session.created") == 0) {
         ESP_LOGI(TAG, "<- session.created");
         post(EV_SESSION_CREATED);
@@ -858,6 +903,8 @@ static void send_session_update(void)
     cJSON *audio = cJSON_AddObjectToObject(session, "audio");
     cJSON *in = cJSON_AddObjectToObject(audio, "input");
     cJSON_AddItemToObject(in, "format", pcm_format());
+    cJSON *transcription = cJSON_AddObjectToObject(in, "transcription");   /* question text for the history */
+    cJSON_AddStringToObject(transcription, "model", TRANSCRIBE_MODEL);
     cJSON *vad = cJSON_AddObjectToObject(in, "turn_detection");
     cJSON_AddStringToObject(vad, "type", "server_vad");
     cJSON_AddNumberToObject(vad, "silence_duration_ms", 600);
@@ -912,7 +959,7 @@ static size_t build_delete(char *out, size_t cap, void *arg)
 /* The question ended: take the newest camera frame, delete the previous picture from the
  * conversation, upload the new one and tell the turn logic how it went. Returns the action
  * for the turn logic (RESPOND / RESPOND_NO_PICTURE, or NONE if the session was lost). */
-static vt_action_t take_and_send_picture(void)
+static vt_action_t take_and_send_picture(unsigned turn, int64_t question_end_ms)
 {
     portENTER_CRITICAL(&s_vt_mux);
     int64_t warmup_ms = vt_warmup_remaining_ms(&s_vt, now_ms());
@@ -943,7 +990,16 @@ static vt_action_t take_and_send_picture(void)
         picture_args_t args = { .id = id, .jpeg = jpeg, .jpeg_len = jpeg_len };
         ok = send_picture_message("conversation.item.create (picture)", image_message_len(id, jpeg_len),
                                   build_picture, &args);
-        heap_caps_free(jpeg);
+        TR_LOCK();
+        tr_set_picture(&s_tr, turn, ok, number, jpeg_len, (int)(now_ms() - question_end_ms));
+        TR_UNLOCK();
+        if (sd_log_enabled()) {
+            char path[96];
+            tr_path(path, sizeof(path), sd_log_session(), turn, "frame.jpg");
+            sd_log_write(path, jpeg, jpeg_len, false);   /* the writer frees the buffer */
+        } else {
+            heap_caps_free(jpeg);
+        }
     }
 
     portENTER_CRITICAL(&s_vt_mux);
@@ -1075,6 +1131,52 @@ static void aec_selftest(void)
 }
 #endif
 
+/* Write the turns that are complete (reply done, question text arrived) to the SD card:
+ * <session>/<turn>/turn.json, plus one line in <session>/history.jsonl. The picture was queued
+ * when it was taken. */
+static void flush_turn_records(void)
+{
+    if (!sd_log_enabled()) {
+        return;
+    }
+    static tr_turn_t done;   /* only used by the main loop */
+    while (true) {
+        TR_LOCK();
+        bool got = tr_take_finished(&s_tr, now_ms(), &done);
+        TR_UNLOCK();
+        if (!got) {
+            return;
+        }
+        char when[24];
+        tr_format_time(when, sizeof(when), done.wall_time);
+        char dir[8];
+        tr_turn_dir_name(dir, sizeof(dir), done.turn);
+        char *json = tr_to_json(&done, sd_log_session(), when, dir);
+        if (!json) {
+            ESP_LOGW(TAG, "Out of memory: turn %u not saved", done.turn);
+            continue;
+        }
+        size_t n = strlen(json);
+        char *line = realloc(json, n + 2);          /* one line, newline terminated */
+        if (!line) {
+            free(json);
+            continue;
+        }
+        line[n] = '\n';
+        line[n + 1] = '\0';
+        char *copy = malloc(n + 2);
+        char path[96];
+        if (copy) {
+            memcpy(copy, line, n + 2);
+            tr_path(path, sizeof(path), sd_log_session(), 0, NULL);
+            strlcat(path, "/history.jsonl", sizeof(path));
+            sd_log_write(path, copy, n + 1, true);
+        }
+        tr_path(path, sizeof(path), sd_log_session(), done.turn, "turn.json");
+        sd_log_write(path, line, n + 1, false);
+    }
+}
+
 void app_main(void)
 {
     esp_err_t ret = nvs_flash_init();
@@ -1107,6 +1209,11 @@ void app_main(void)
     };
     vt_init(&s_vt, &vt_cfg);
 
+    tr_init(&s_tr);
+    s_tr_lock = xSemaphoreCreateMutex();
+    /* Before Wi-Fi: the SDMMC host is shared with the Wi-Fi chip's SDIO link (other slot). */
+    sd_log_init();   /* no card: history logging stays off, everything else works */
+
     s_play_buf = xStreamBufferCreateWithCaps(PLAY_RING_BYTES, 1, MALLOC_CAP_SPIRAM);
     s_up_buf = xStreamBufferCreateWithCaps(SAMPLE_RATE * 2 * 4, 1, MALLOC_CAP_SPIRAM);
     s_queue = xQueueCreate(16, sizeof(app_event_t));
@@ -1137,6 +1244,11 @@ void app_main(void)
     if (!wifi_connect()) {
         ESP_LOGE(TAG, "Failed to connect to Wi-Fi SSID \"%s\"", WIFI_SSID);
         return;
+    }
+
+    if (sd_log_enabled()) {
+        esp_sntp_config_t sntp = ESP_NETIF_SNTP_DEFAULT_CONFIG("pool.ntp.org");
+        esp_netif_sntp_init(&sntp);   /* time stamps for the history; it is fine if this never syncs */
     }
 
     snprintf(s_auth_header, sizeof(s_auth_header), "Authorization: Bearer %s\r\n", s_api_key);
@@ -1201,7 +1313,13 @@ void app_main(void)
                 vt_action_t act = vt_on_speech_stopped(&s_vt, now_ms());
                 portEXIT_CRITICAL(&s_vt_mux);
                 if (act == VT_ACT_TAKE_PICTURE) {
-                    send_response_create(take_and_send_picture());
+                    int64_t question_end_ms = now_ms();
+                    TR_LOCK();
+                    tr_turn_t *rec = tr_begin(&s_tr, s_stop_item_id, question_end_ms);
+                    rec->wall_time = time(NULL);
+                    unsigned turn = rec->turn;
+                    TR_UNLOCK();
+                    send_response_create(take_and_send_picture(turn, question_end_ms));
                 }
                 break;
             }
@@ -1212,6 +1330,9 @@ void app_main(void)
                 break;
             case EV_DISCONNECTED:
                 session_ready_changed(false);   /* the session restarts after the client reconnects */
+                TR_LOCK();
+                tr_abort_all(&s_tr, "disconnected", now_ms());
+                TR_UNLOCK();
                 camera_stream_stop();
                 break;
             case EV_ERROR:
@@ -1219,6 +1340,8 @@ void app_main(void)
                 break;
             }
         }
+
+        flush_turn_records();
 
         bool busy = s_user_speaking || s_responding || s_playing;
         portENTER_CRITICAL(&s_vt_mux);
