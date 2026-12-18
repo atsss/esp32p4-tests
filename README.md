@@ -33,6 +33,7 @@ ESP-IDF includes FreeRTOS, so it does not need to be installed separately.
 | `camera_capture/` | Brings up the SC2336 MIPI-CSI camera, captures one 1280x720 RGB565 frame and dumps a downscaled copy over serial (camera step 1) |
 | `camera_jpeg/` | Captures a frame, downscales it with the PPA and encodes it with the hardware JPEG encoder at several sizes and qualities, saving the files to the SD card (camera step 2) |
 | `realtime_api_image/` | Captures a camera picture, sends it to the OpenAI Realtime API with a question, and logs the text answer, timings and token usage (camera step 3) |
+| `camera_voice_oneshot/` | Press the BOOT button, ask a spoken question about what the camera sees, and hear the answer (camera step 4) |
 
 ## 1. Set Up the Development Environment
 
@@ -1026,6 +1027,126 @@ Notes:
 - Incoming events over 48 KB are dropped (`MAX_EVENT_BYTES`), as in `realtime_api_text`.
   The server's `conversation.item.added/done` events for the image message did not hit
   that limit at any of the three sizes.
+
+### 4.15 Run `camera_voice_oneshot`
+
+`camera_voice_oneshot` is step 4 of the camera roadmap (issue #20). It joins the audio path
+of `realtime_api_audio` (section 4.10) with the camera path of `realtime_api_image`
+(section 4.14): **press the BOOT button, ask a question out loud about what the camera sees,
+and hear the answer.** The wake word is not used here, so camera problems can be told apart
+from wake word problems; `voice_assistant_vision` (step 5) will add it.
+
+```text
+BOOT pressed:  picture (SC2336) -> PPA downscale -> JPEG
+               -> conversation.item.create (input_image, no text)
+               -> beep ("go ahead")
+               -> mic 24 kHz PCM16 -> input_audio_buffer.append   --->  OpenAI (server VAD)
+               speaker <- 24 kHz PCM16 <- response.output_audio.delta <-  OpenAI
+answer played: back to idle (nothing is uploaded); press the button again to ask again
+```
+
+- **Picture at the start of the turn.** The frame is taken when you press the button, so
+  "What can you see now?" is about that moment. It is uploaded as its own user message
+  before the microphone starts, so the server has it when it answers your question.
+- **One turn per press.** The mic is uploaded only between the beep and the end of the
+  answer, so nothing is streamed (or billed) while idle. The WebSocket session stays open
+  between turns.
+- **Turn states.** `IDLE -> CAPTURING -> LISTENING -> ANSWERING -> IDLE`. If you say nothing
+  within `LISTEN_TIMEOUT_MS` (8 s) after the beep, the turn is dropped (the audio buffer is
+  cleared on the server). A turn never lasts more than `TURN_LIMIT_S` (60 s).
+- **Half duplex.** As in `realtime_api_audio`, there is no echo cancellation yet, so the mic
+  is muted while the reply plays. You cannot interrupt a reply.
+- **Shared I2C bus.** The camera's SCCB and the ES8311 codec both use GPIO7 (SDA) and GPIO8
+  (SCL). The app creates the I2C bus once for the codec and hands the same handle to
+  `esp_video` (`camera_init(i2c_bus)`); creating it twice on the same port would fail.
+- **Button.** The BOOT button is GPIO35, active low, read with the internal pull-up and a
+  30 ms debounce. Holding it while pressing RESET still enters download mode, as usual.
+  GPIO35 is shared with Ethernet RMII on this chip, so it cannot be used as a button if you
+  also enable Ethernet.
+- **Memory/flash.** Needs PSRAM. The partition table is the one of `realtime_api_image`
+  (`creds` at 0x190000, so a key provisioned for another Realtime project is found here too,
+  and a 3 MB app partition).
+
+Setup is the same as in sections 4.9 and 4.14 (Wi-Fi in `main/wifi_credentials.h`, API key in
+the `creds` partition via `tools/provision.sh`):
+
+```bash
+cd camera_voice_oneshot
+cp main/wifi_credentials.h.example main/wifi_credentials.h      # edit it (skip if it exists)
+idf.py set-target esp32p4
+idf.py -p <port> flash
+tools/provision.sh <port> --check                               # is a key stored?
+idf.py -p <port> monitor
+```
+
+Wait for `Session ready`, point the camera at something, press **BOOT**, wait for the beep
+(about 1.5 s) and ask, for example, "What can you see now?".
+
+Expected log of one turn (times are examples from the test board):
+
+```text
+I (...) CAMERA_VOICE: Session ready. Press the BOOT button, then ask about what the camera sees.
+I (...) CAMERA_VOICE: Button pressed: taking a picture ...
+I (...) CAMERA_VOICE: Picture: 960x528 JPEG q80, 63778 bytes (capture 1118 ms, scale + encode 21 ms)
+I (...) CAMERA_VOICE: -> conversation.item.create (picture, 85188 bytes): upload done in 63 ms
+I (...) CAMERA_VOICE: Picture is in the conversation 1243 ms after the button press
+I (...) CAMERA_VOICE: Listening: ask about what the camera sees (up to 8 s to start)
+I (...) CAMERA_VOICE: <- speech started
+I (...) CAMERA_VOICE: <- speech stopped
+I (...) CAMERA_VOICE: <- response.created
+I (...) CAMERA_VOICE: Mic muted (reply in progress)
+I (...) CAMERA_VOICE: first reply audio 922 ms after you stopped speaking
+I can see a cluster of large green leaves, ...          <- transcript of the spoken reply
+I (...) CAMERA_VOICE: <- response.done (status: completed)
+I (...) CAMERA_VOICE: usage: input 451 (image 323, audio 18, text 110), output 256 tokens (includes earlier turns of this session)
+I (...) CAMERA_VOICE: Playback finished
+I (...) CAMERA_VOICE: Turn finished (answer played) after 15 s. Press the BOOT button to ask again.
+```
+
+The transcript text is printed as it streams, so it can appear in the middle of a log line.
+
+**Where the time goes** (from the same turn, counted from the button press):
+
+| Step | Time |
+|---|---|
+| Picture taken and uploaded | 1.2 s (1.1 s of it is the 30 warm-up frames for auto exposure) |
+| Beep, then listening | about 1.5 s |
+| You speak | about 1.5 s (here, after about 1.4 s of waiting) |
+| First reply audio after you stop | 0.9 s |
+| Whole answer played | 9 s of speech for two sentences |
+
+So the answer starts about 5 s after the press, and most of that is the warm-up and you
+starting to speak, not the network. The warm-up is the part that could be shortened
+(`WARMUP_FRAMES`), for example by keeping the camera streaming between turns; that is not
+done here.
+
+Settings (`#define`s at the top of `main/camera_voice_oneshot.c`):
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `BUTTON_IO` | 35 | BOOT button, active low |
+| `IMAGE_SCALE_N`, `IMAGE_QUALITY` | 12, 80 | Picture size (12/16 of 1280x720 = 960x528) and JPEG quality; see section 4.14 |
+| `WARMUP_FRAMES` | 30 | Frames skipped before the capture so auto exposure / white balance settle |
+| `LISTEN_TIMEOUT_MS` | 8000 | No speech after the beep: give up |
+| `TURN_LIMIT_S` | 60 | Hard cap for one turn |
+| `HALF_DUPLEX`, `MIC_HOLDOFF_MS` | 1, 700 | Mute the mic during the reply (no echo cancellation) and for a short time afterwards |
+| `BEEP_MS` | 120 | Length of the "go ahead" tone |
+| `DUMP_JPEG` | 0 | 1: print the sent JPEG over serial (takes about 10 s per picture, so the turn starts late) |
+| `MIC_GAIN_DB`, `SPEAKER_VOLUME` | 36, 60 | Mic gain (6 dB steps) and speaker volume |
+| `VOICE`, `REALTIME_MODEL` | `marin`, `gpt-realtime-2.1` | Voice and model |
+
+Notes:
+
+- **History grows.** Every press adds a picture and your question to the same session, so
+  the input tokens grow with each turn (the `usage:` line shows the total, including earlier
+  turns). Step 5 should decide whether to drop old pictures.
+- **Reply length.** The instructions ask for one or two short sentences, and the reply in the
+  test was two fairly long ones (about 9 s of speech). Tighten `INSTRUCTIONS` if you want
+  shorter answers.
+- **Privacy.** A picture is taken and uploaded only when you press the button.
+- **What was tested.** One turn on the test board (v1.6): the picture, the spoken question,
+  the spoken answer and the return to idle. Not tested: a second turn in the same session,
+  the no-speech timeout and the 60 s limit, and a harder scene (a small or distant object).
 
 ## 5. Host Unit Tests (no board needed)
 
