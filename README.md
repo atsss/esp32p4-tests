@@ -30,6 +30,7 @@ ESP-IDF includes FreeRTOS, so it does not need to be installed separately.
 | `realtime_api_text/` | Sends a text message to the OpenAI Realtime API over a WebSocket and logs the streamed text reply |
 | `realtime_api_audio/` | Voice conversation with the OpenAI Realtime API: mic audio up, spoken reply through the speaker |
 | `voice_assistant/` | The final assistant: wake word "Hi, ESP" + Realtime API conversation + echo cancellation (barge-in over the speaker) |
+| `camera_capture/` | Brings up the SC2336 MIPI-CSI camera, captures one 1280x720 RGB565 frame and dumps a downscaled copy over serial (camera step 1) |
 
 ## 1. Set Up the Development Environment
 
@@ -787,6 +788,63 @@ The speaker volume matters: a louder speaker gives more echo, and the AEC cannot
 remove everything. If the assistant sometimes interrupts itself, lower
 `SPEAKER_VOLUME`.
 
+### 4.12 Run `camera_capture`
+
+`camera_capture` is step 1 of the camera roadmap (issue #20). It brings up the
+SC2336 MIPI-CSI camera that comes with the kit through the `esp_video` component
+(V4L2 API), skips 10 frames so auto exposure and white balance can settle, captures
+one 1280x720 RGB565 frame, logs its details and prints a 1-in-4 pixel copy
+(320x180) as base64 over the serial console so you can look at it on a PC.
+
+- **Camera.** SC2336 on the MIPI-CSI connector. The sensor is controlled over SCCB
+  (I2C) on GPIO7 (SDA) and GPIO8 (SCL), the same bus as the ES8311 codec. No reset or
+  power-down pin is used. These pins are the ones from the `esp_video` example for the
+  Function-EV-Board V1.4 and V1.5; the code was tested on a V1.6 board (chip revision
+  v3.2), where they also work.
+- **ISP.** The ISP converts the raw sensor output to RGB565. The pipeline controller
+  (`CONFIG_ESP_VIDEO_ENABLE_ISP_PIPELINE_CONTROLLER=y`, set in `sdkconfig.defaults`)
+  adds auto white balance and auto exposure; without it the picture is green and
+  badly exposed.
+- **Needs PSRAM.** The frame buffers (1.8 MB each) are in PSRAM.
+
+```bash
+cd camera_capture
+idf.py set-target esp32p4
+idf.py -p <port> flash monitor
+```
+
+Expected log:
+
+```text
+I (...) sc2336: Detected Camera sensor PID=0xcb3a
+I (...) camera_capture: camera initialised
+I (...) camera_capture: driver: MIPI-CSI, card: MIPI-CSI, bus: esp32p4:MIPI-CSI
+I (...) camera_capture: format: 1280x720, fourcc 0x50424752, stride 0, image size 0
+I (...) camera_capture: first frame after 42 ms
+I (...) camera_capture: captured frame #10: 1843200 bytes (375 ms after stream on)
+FRAME_BEGIN rgb565 320 180
+...base64 lines...
+FRAME_END
+I (...) camera_capture: capture OK
+```
+
+The driver reports `stride 0` and `image size 0` after setting the format, so the
+code uses `width * 2` as the stride. The serial dump takes about 14 s.
+
+#### Viewing the captured frame
+
+Save the monitor output to a file and convert the dump to an image (no third-party
+packages needed). The result is a PPM file that most image viewers open:
+
+```bash
+idf.py -p <port> monitor | tee /tmp/monitor.log     # stop with Ctrl+] after "capture OK"
+python3 -I tools/frame_to_ppm.py /tmp/monitor.log /tmp/frame.ppm
+```
+
+Run the script from the `camera_capture` directory. `idf.py monitor` needs a
+terminal; if you cannot use it, any serial reader that saves the output to a file
+works.
+
 ## 5. Host Unit Tests (no board needed)
 
 The hardware-independent logic of `voice_timer` has GoogleTest unit tests that run on a normal computer, with no ESP-IDF and no board. This works on Linux and on macOS (including Apple Silicon), so you can develop and check changes without being able to flash. CI runs the same tests on every pull request.
@@ -883,3 +941,11 @@ there.
 
 **Serial port busy** – Close any other terminal or application using the port
 before running `idf.py monitor` again.
+
+**Camera: the frame has a green cast and a blown-out strip** – The frame has a
+green cast and a blown-out strip on the left, which looks like missing auto white
+balance and exposure. Enable `CONFIG_ESP_VIDEO_ENABLE_ISP_PIPELINE_CONTROLLER=y`
+(it is already in `camera_capture/sdkconfig.defaults`), delete `sdkconfig`, run
+`idf.py set-target esp32p4` and flash again. With it enabled the colours were
+neutral. A still washed-out area next to a window is the scene (backlight), not a
+bug; more warm-up frames let the auto exposure settle further.
