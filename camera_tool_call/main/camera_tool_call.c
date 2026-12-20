@@ -48,6 +48,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "cJSON.h"
 #include "driver/i2c_master.h"
@@ -61,6 +62,7 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_netif.h"
+#include "esp_netif_sntp.h"
 #include "esp_timer.h"
 #include "esp_websocket_client.h"
 #include "esp_wifi.h"
@@ -69,6 +71,7 @@
 #include "freertos/event_groups.h"
 #include "freertos/idf_additions.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 #include "freertos/stream_buffer.h"
 #include "freertos/task.h"
 #include "mbedtls/base64.h"
@@ -81,7 +84,9 @@
 #include "look_skill.h"
 #include "picture.h"
 #include "resample.h"
+#include "sd_log.h"
 #include "skill.h"
+#include "turn_record.h"
 
 #if __has_include("wifi_credentials.h")
 #include "wifi_credentials.h"
@@ -101,6 +106,7 @@ static const char *TAG = "TOOLS";
 /* Model names change over time; check the OpenAI docs if the server rejects this one. */
 #define REALTIME_MODEL     "gpt-realtime-2.1"
 #define REALTIME_URI       "wss://api.openai.com/v1/realtime?model=" REALTIME_MODEL
+#define TRANSCRIBE_MODEL   "gpt-4o-mini-transcribe"   /* writes the question text into the SD card history */
 #define VOICE              "marin"
 #define INSTRUCTIONS       "You are a friendly voice assistant running on a small microcontroller with a camera " \
                            "and a timer. Speak English and keep every answer to one or two short sentences. " \
@@ -384,6 +390,20 @@ static volatile int64_t s_upload_not_before_us;
 static volatile uint32_t s_played_samples;     /* 16 kHz samples played for the current response */
 static char s_item_id[96];                     /* id of the assistant item being played */
 
+/* History of the conversation (question, answer, tool calls, picture), written to the SD card.
+ * Used by the WebSocket task, the skill task and the main loop, so every call holds the lock. */
+static tr_t s_tr;
+static SemaphoreHandle_t s_tr_lock;
+static volatile int64_t s_question_end_ms;     /* uptime when the latest question ended (speech_stopped) */
+static const char *s_current_call_id;          /* tool call being run by the skill task (for the picture) */
+#define TR_LOCK()   xSemaphoreTake(s_tr_lock, portMAX_DELAY)
+#define TR_UNLOCK() xSemaphoreGive(s_tr_lock)
+
+static int64_t now_ms(void)
+{
+    return esp_timer_get_time() / 1000;
+}
+
 typedef enum {
     EV_WAKE,
     EV_DISCONNECTED,
@@ -599,7 +619,29 @@ static volatile int s_tools_pending;    /* function calls queued or running */
 
 static void send_json(cJSON *obj, const char *label);
 
-/* Queue every function call in a finished response for the skill task. */
+static bool function_call_valid(const cJSON *item)
+{
+    const cJSON *type = cJSON_GetObjectItemCaseSensitive(item, "type");
+    const cJSON *name = cJSON_GetObjectItemCaseSensitive(item, "name");
+    const cJSON *call_id = cJSON_GetObjectItemCaseSensitive(item, "call_id");
+    return cJSON_IsString(type) && strcmp(type->valuestring, "function_call") == 0 &&
+           cJSON_IsString(name) && cJSON_IsString(call_id);
+}
+
+/* How many well-formed function calls a finished response holds. */
+static int count_function_calls(const cJSON *resp)
+{
+    int n = 0;
+    const cJSON *item;
+    cJSON_ArrayForEach(item, cJSON_GetObjectItemCaseSensitive(resp, "output")) {
+        n += function_call_valid(item);
+    }
+    return n;
+}
+
+/* Queue every function call in a finished response for the skill task. The history already
+ * knows the response ended with tool calls (tr_on_response_done), and each call is recorded
+ * before it is queued, so its result can never arrive first. */
 static void queue_function_calls(const cJSON *resp)
 {
     const cJSON *output = cJSON_GetObjectItemCaseSensitive(resp, "output");
@@ -609,13 +651,13 @@ static void queue_function_calls(const cJSON *resp)
         if (!cJSON_IsString(type) || strcmp(type->valuestring, "function_call") != 0) {
             continue;
         }
-        const cJSON *name = cJSON_GetObjectItemCaseSensitive(item, "name");
-        const cJSON *args = cJSON_GetObjectItemCaseSensitive(item, "arguments");
-        const cJSON *call_id = cJSON_GetObjectItemCaseSensitive(item, "call_id");
-        if (!cJSON_IsString(name) || !cJSON_IsString(call_id)) {
+        if (!function_call_valid(item)) {
             ESP_LOGW(TAG, "Malformed function_call item, ignored");
             continue;
         }
+        const cJSON *name = cJSON_GetObjectItemCaseSensitive(item, "name");
+        const cJSON *args = cJSON_GetObjectItemCaseSensitive(item, "arguments");
+        const cJSON *call_id = cJSON_GetObjectItemCaseSensitive(item, "call_id");
         skill_call_t *c = malloc(sizeof(*c));
         if (c) {
             c->call_id = strdup(call_id->valuestring);
@@ -627,13 +669,23 @@ static void queue_function_calls(const cJSON *resp)
                 free(c->call_id); free(c->name); free(c->args); free(c);
             }
             ESP_LOGW(TAG, "Out of memory for a function call");
+            TR_LOCK();
+            tr_on_tool_call(&s_tr, call_id->valuestring, name->valuestring, "");
+            tr_on_tool_result(&s_tr, call_id->valuestring, false, "not run: out of memory");
+            TR_UNLOCK();
             continue;
         }
         ESP_LOGI(TAG, "<- function_call %s(%s)", c->name, c->args);
+        TR_LOCK();
+        tr_on_tool_call(&s_tr, c->call_id, c->name, c->args);
+        TR_UNLOCK();
         s_tools_pending++;
         if (xQueueSend(s_skill_queue, &c, 0) != pdTRUE) {
             s_tools_pending--;
             ESP_LOGW(TAG, "Skill queue full, dropped %s", c->name);
+            TR_LOCK();
+            tr_on_tool_result(&s_tr, c->call_id, false, "not run: the skill queue was full");
+            TR_UNLOCK();
             free(c->call_id); free(c->name); free(c->args); free(c);
         }
     }
@@ -646,8 +698,13 @@ static void skill_task(void *arg)
     while (true) {
         skill_call_t *c;
         xQueueReceive(s_skill_queue, &c, portMAX_DELAY);
+        s_current_call_id = c->call_id;     /* camera__look files its picture under this call's turn */
         bool ok = skill_invoke(c->name, c->args, out, sizeof(out));
+        s_current_call_id = NULL;
         ESP_LOGI(TAG, "%s -> %s %s", c->name, ok ? "ok" : "FAILED", out);
+        TR_LOCK();
+        tr_on_tool_result(&s_tr, c->call_id, ok, out);
+        TR_UNLOCK();
 
         if (s_session_ready && esp_websocket_client_is_connected(s_client)) {
             cJSON *root = cJSON_CreateObject();
@@ -756,6 +813,9 @@ static void handle_server_event(const char *json)
             strlcpy(s_item_id, item->valuestring, sizeof(s_item_id));
         }
         if (cJSON_IsString(delta)) {
+            TR_LOCK();
+            tr_on_first_audio(&s_tr, now_ms());
+            TR_UNLOCK();
             handle_audio_delta(delta->valuestring, strlen(delta->valuestring));
         }
     } else if (strcmp(type, "response.output_audio_transcript.delta") == 0) {
@@ -763,6 +823,9 @@ static void handle_server_event(const char *json)
         if (cJSON_IsString(delta)) {
             printf("%s", delta->valuestring);
             fflush(stdout);
+            TR_LOCK();
+            tr_on_answer_delta(&s_tr, delta->valuestring);
+            TR_UNLOCK();
         }
     } else if (strcmp(type, "response.output_audio_transcript.done") == 0) {
         printf("\n");
@@ -777,10 +840,19 @@ static void handle_server_event(const char *json)
         post(EV_SPEECH_STARTED);
     } else if (strcmp(type, "input_audio_buffer.speech_stopped") == 0) {
         ESP_LOGI(TAG, "<- speech stopped");
+        const cJSON *stop_item = cJSON_GetObjectItemCaseSensitive(root, "item_id");
+        s_question_end_ms = now_ms();
+        TR_LOCK();
+        tr_turn_t *rec = tr_begin(&s_tr, cJSON_IsString(stop_item) ? stop_item->valuestring : "", s_question_end_ms);
+        rec->wall_time = time(NULL);
+        TR_UNLOCK();
         s_user_speaking = false;
         touch_activity();
     } else if (strcmp(type, "response.created") == 0) {
         ESP_LOGI(TAG, "<- response.created");
+        TR_LOCK();
+        tr_on_response_created(&s_tr);
+        TR_UNLOCK();
         s_responding = true;
         s_response_done = false;
         s_played_samples = 0;
@@ -791,11 +863,45 @@ static void handle_server_event(const char *json)
         const cJSON *status = resp ? cJSON_GetObjectItemCaseSensitive(resp, "status") : NULL;
         ESP_LOGI(TAG, "<- response.done (status: %s)",
                  cJSON_IsString(status) ? status->valuestring : "?");
+        bool completed = resp && cJSON_IsString(status) && strcmp(status->valuestring, "completed") == 0;
+        int tool_calls = completed ? count_function_calls(resp) : 0;   /* skip cancelled/failed responses */
+        const cJSON *usage = resp ? cJSON_GetObjectItemCaseSensitive(resp, "usage") : NULL;
+        tr_usage_t tu = { -1, -1, -1, -1, -1 };
+        if (usage) {
+            const cJSON *in_tok = cJSON_GetObjectItemCaseSensitive(usage, "input_tokens");
+            const cJSON *out_tok = cJSON_GetObjectItemCaseSensitive(usage, "output_tokens");
+            const cJSON *d = cJSON_GetObjectItemCaseSensitive(usage, "input_token_details");
+            const cJSON *img_tok = d ? cJSON_GetObjectItemCaseSensitive(d, "image_tokens") : NULL;
+            const cJSON *aud_tok = d ? cJSON_GetObjectItemCaseSensitive(d, "audio_tokens") : NULL;
+            const cJSON *txt_tok = d ? cJSON_GetObjectItemCaseSensitive(d, "text_tokens") : NULL;
+            tu = (tr_usage_t){ cJSON_IsNumber(in_tok) ? in_tok->valueint : -1,
+                               cJSON_IsNumber(img_tok) ? img_tok->valueint : -1,
+                               cJSON_IsNumber(aud_tok) ? aud_tok->valueint : -1,
+                               cJSON_IsNumber(txt_tok) ? txt_tok->valueint : -1,
+                               cJSON_IsNumber(out_tok) ? out_tok->valueint : -1 };
+            ESP_LOGI(TAG, "usage: input %d (image %d, audio %d, text %d), output %d tokens",
+                     tu.input, tu.image, tu.audio, tu.text, tu.output);
+        }
+        TR_LOCK();
+        tr_on_response_done(&s_tr, cJSON_IsString(status) ? status->valuestring : "unknown", &tu, tool_calls, now_ms());
+        TR_UNLOCK();
         s_responding = false;
         s_response_done = true;
         touch_activity();
-        if (resp && cJSON_IsString(status) && strcmp(status->valuestring, "completed") == 0) {
-            queue_function_calls(resp);     /* skip cancelled/failed responses */
+        if (tool_calls > 0) {
+            queue_function_calls(resp);
+        }
+    } else if (strcmp(type, "conversation.item.input_audio_transcription.completed") == 0 ||
+               strcmp(type, "conversation.item.input_audio_transcription.failed") == 0) {
+        bool failed = strstr(type, ".failed") != NULL;
+        const cJSON *item = cJSON_GetObjectItemCaseSensitive(root, "item_id");
+        const cJSON *text = cJSON_GetObjectItemCaseSensitive(root, "transcript");
+        if (cJSON_IsString(item)) {
+            const char *q = (!failed && cJSON_IsString(text)) ? text->valuestring : NULL;
+            ESP_LOGI(TAG, "<- question text: %s", q ? q : "(transcription failed)");
+            TR_LOCK();
+            tr_on_question(&s_tr, item->valuestring, q);
+            TR_UNLOCK();
         }
     } else if (strcmp(type, "session.created") == 0) {
         ESP_LOGI(TAG, "<- session.created");
@@ -923,6 +1029,8 @@ static void send_session_update(void)
     cJSON *audio = cJSON_AddObjectToObject(session, "audio");
     cJSON *in = cJSON_AddObjectToObject(audio, "input");
     cJSON_AddItemToObject(in, "format", pcm_format());
+    cJSON *transcription = cJSON_AddObjectToObject(in, "transcription");   /* question text for the history */
+    cJSON_AddStringToObject(transcription, "model", TRANSCRIBE_MODEL);
     cJSON *vad = cJSON_AddObjectToObject(in, "turn_detection");
     cJSON_AddStringToObject(vad, "type", "server_vad");
     cJSON_AddNumberToObject(vad, "silence_duration_ms", 600);
@@ -982,9 +1090,42 @@ static volatile int64_t s_camera_started_ms;   /* when streaming started (uptime
 static unsigned s_picture_number;              /* last used camera item number (never reused) */
 static unsigned s_picture_in_session;          /* number of the picture the server holds, 0 = none */
 
+/* Remember in the history that camera__look ran in this turn, and how it went. */
+static void record_picture(bool ok, unsigned number, size_t jpeg_len, int64_t t_done_ms)
+{
+    if (!s_current_call_id) {
+        return;
+    }
+    TR_LOCK();
+    unsigned turn = tr_turn_of_call(&s_tr, s_current_call_id);
+    if (turn) {
+        tr_set_picture(&s_tr, turn, ok, number, jpeg_len, (int)(t_done_ms - s_question_end_ms));
+    }
+    TR_UNLOCK();
+}
+
+/* Queue the picture for the SD card (the writer frees it) or free it. */
+static void save_frame(uint8_t *jpeg, size_t jpeg_len)
+{
+    unsigned turn = 0;
+    if (s_current_call_id) {
+        TR_LOCK();
+        turn = tr_turn_of_call(&s_tr, s_current_call_id);
+        TR_UNLOCK();
+    }
+    if (sd_log_enabled() && turn) {
+        char path[96];
+        tr_path(path, sizeof(path), sd_log_session(), turn, "frame.jpg");
+        sd_log_write(path, jpeg, jpeg_len, false);
+    } else {
+        heap_caps_free(jpeg);
+    }
+}
+
 static look_result_t look_take_picture(void)
 {
     if (!camera_stream_running() || !s_session_ready) {
+        record_picture(false, 0, 0, now_ms());
         return LOOK_NO_CAMERA;
     }
     int64_t warmup_ms = CAMERA_WARMUP_MS - (esp_timer_get_time() / 1000 - s_camera_started_ms);
@@ -997,6 +1138,7 @@ static look_result_t look_take_picture(void)
     size_t jpeg_len = 0;
     uint8_t *jpeg = picture_capture_jpeg(IMAGE_SCALE_N, IMAGE_QUALITY, &jpeg_len);
     if (!jpeg) {
+        record_picture(false, 0, 0, now_ms());
         return LOOK_FAILED;
     }
     unsigned old_number = s_picture_in_session;
@@ -1011,7 +1153,8 @@ static look_result_t look_take_picture(void)
     picture_args_t args = { .id = id, .jpeg = jpeg, .jpeg_len = jpeg_len };
     bool ok = send_picture_message("conversation.item.create (picture)", image_message_len(id, jpeg_len),
                                    build_picture, &args);
-    heap_caps_free(jpeg);
+    record_picture(ok, number, jpeg_len, now_ms());
+    save_frame(jpeg, jpeg_len);
     if (ok) {
         s_picture_in_session = number;
         ESP_LOGI(TAG, "Picture %s is in the conversation (%lld ms)", id, (long long)((esp_timer_get_time() - t0) / 1000));
@@ -1162,6 +1305,52 @@ static void timer_selftest(void)
 }
 #endif
 
+/* Write the turns that are complete (answer done, question text arrived, tool results in) to
+ * the SD card: <session>/<turn>/turn.json, plus one line in <session>/history.jsonl. The picture
+ * was queued when it was taken. */
+static void flush_turn_records(void)
+{
+    if (!sd_log_enabled()) {
+        return;
+    }
+    static tr_turn_t done;   /* only used by the main loop */
+    while (true) {
+        TR_LOCK();
+        bool got = tr_take_finished(&s_tr, now_ms(), &done);
+        TR_UNLOCK();
+        if (!got) {
+            return;
+        }
+        char when[24];
+        tr_format_time(when, sizeof(when), done.wall_time);
+        char dir[8];
+        tr_turn_dir_name(dir, sizeof(dir), done.turn);
+        char *json = tr_to_json(&done, sd_log_session(), when, dir);
+        if (!json) {
+            ESP_LOGW(TAG, "Out of memory: turn %u not saved", done.turn);
+            continue;
+        }
+        size_t n = strlen(json);
+        char *line = realloc(json, n + 2);          /* one line, newline terminated */
+        if (!line) {
+            free(json);
+            continue;
+        }
+        line[n] = '\n';
+        line[n + 1] = '\0';
+        char *copy = malloc(n + 2);
+        char path[96];
+        if (copy) {
+            memcpy(copy, line, n + 2);
+            tr_path(path, sizeof(path), sd_log_session(), 0, NULL);
+            strlcat(path, "/history.jsonl", sizeof(path));
+            sd_log_write(path, copy, n + 1, true);
+        }
+        tr_path(path, sizeof(path), sd_log_session(), done.turn, "turn.json");
+        sd_log_write(path, line, n + 1, false);
+    }
+}
+
 void app_main(void)
 {
     esp_err_t ret = nvs_flash_init();
@@ -1186,6 +1375,11 @@ void app_main(void)
     audio_init();
     ESP_ERROR_CHECK(camera_init(s_i2c_bus));
     look_skill_init(&s_look_ops);
+
+    tr_init(&s_tr);
+    s_tr_lock = xSemaphoreCreateMutex();
+    /* Before Wi-Fi: the SDMMC host is shared with the Wi-Fi chip's SDIO link (other slot). */
+    sd_log_init();   /* no card: history logging stays off, everything else works */
 
     s_play_buf = xStreamBufferCreateWithCaps(PLAY_RING_BYTES, 1, MALLOC_CAP_SPIRAM);
     s_up_buf = xStreamBufferCreateWithCaps(SAMPLE_RATE * 2 * 4, 1, MALLOC_CAP_SPIRAM);
@@ -1227,6 +1421,11 @@ void app_main(void)
     if (!wifi_connect()) {
         ESP_LOGE(TAG, "Failed to connect to Wi-Fi SSID \"%s\"", WIFI_SSID);
         return;
+    }
+
+    if (sd_log_enabled()) {
+        esp_sntp_config_t sntp = ESP_NETIF_SNTP_DEFAULT_CONFIG("pool.ntp.org");
+        esp_netif_sntp_init(&sntp);   /* time stamps for the history; it is fine if this never syncs */
     }
 
     snprintf(s_auth_header, sizeof(s_auth_header), "Authorization: Bearer %s\r\n", s_api_key);
@@ -1300,12 +1499,17 @@ void app_main(void)
                 s_state = ST_IDLE;   /* the session restarts after the client reconnects */
                 camera_off();
                 s_picture_in_session = 0;   /* a new session has none of our pictures */
+                TR_LOCK();
+                tr_abort_all(&s_tr, "disconnected", now_ms());
+                TR_UNLOCK();
                 break;
             case EV_ERROR:
                 ESP_LOGE(TAG, "The server reported an error (see above)");
                 break;
             }
         }
+
+        flush_turn_records();
 
         if (s_state == ST_LISTENING) {
             int64_t now = esp_timer_get_time();

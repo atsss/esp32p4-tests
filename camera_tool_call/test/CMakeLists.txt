@@ -1,4 +1,4 @@
-# Host-side unit tests for camera_tool_call's skill layer (registry, timer skill, camera skill). Builds with the host compiler
+# Host-side unit tests for camera_tool_call's skill layer (registry, timer skill, camera skill, turn records). Builds with the host compiler
 # (Linux or macOS, x86_64 or arm64); no ESP-IDF, FreeRTOS or hardware needed.
 # ESP-IDF APIs are replaced by stubs/ (headers) and fakes/ (implementations).
 cmake_minimum_required(VERSION 3.20)
@@ -32,10 +32,12 @@ add_executable(camera_tool_call_tests
     test_skill.cpp
     test_look_skill.cpp
     test_timer_skill.cpp
+    test_turn_record.cpp
     # Code under test (unmodified firmware sources)
     ${MAIN_DIR}/skill.c
     ${MAIN_DIR}/timer_skill.c
     ${MAIN_DIR}/look_skill.c
+    ${MAIN_DIR}/turn_record.c
     # Fakes standing in for ESP-IDF / hardware-bound code
     fakes/fake_esp_timer.c
     fakes/fake_alarm.c

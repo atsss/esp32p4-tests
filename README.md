@@ -1337,7 +1337,40 @@ when the model calls the camera tool.
   `camera__look` returns a frame in milliseconds; nothing is uploaded unless the tool is
   called. Streaming from the wake word is a choice; starting the camera only on a tool call
   would add the 1 s auto exposure warm-up to the answer.
-- **Not included** compared with `voice_assistant_vision`: the SD card history.
+- **History on the microSD card**, same layout as section 4.16 (`/sdcard/vision/sNNNN/` with
+  `history.jsonl` and one `tNNNN/turn.json` per turn), adapted to tool calls:
+
+  ```text
+  /sdcard/vision/s0001/history.jsonl     one JSON line per turn
+  /sdcard/vision/s0001/t0003/turn.json   the same line
+  /sdcard/vision/s0001/t0003/frame.jpg   only if camera__look ran in this turn
+  ```
+
+  ```json
+  {"session":1,"turn":3,"time":"2026-12-20T10:30:45Z","dir":"t0003","question":"What can you see?",
+   "answer":"A green plant on a desk.","status":"completed",
+   "tools":[{"name":"camera__look","args":"{}","ok":true,"result":"{\"ok\":true,...}"}],
+   "picture":{"ok":true,"file":"frame.jpg","item_id":"cam_2","bytes":51234,"ready_ms":412},
+   "first_audio_ms":1350,"usage":{"input":1200,"image":323,"audio":80,"text":797,"output":150}}
+  ```
+
+  - **`tools`** lists every call of the turn with its arguments and result, so you can see
+    whether the model called the right tool or skipped one (`[]` = no tool call). Arguments
+    and results are cut at 256 / 384 bytes (`args_truncated` / `result_truncated`); a result
+    that never arrived is `null`; at most 4 calls are kept (`tools_dropped` counts the rest).
+  - **`picture`** is `null` unless `camera__look` ran; then `ok` says whether the picture was
+    taken and uploaded, and `frame.jpg` exists only when it was.
+  - **One turn, several responses.** A question that triggers a tool gives two responses
+    (the function call, then the spoken answer after `function_call_output` and
+    `response.create`). They are one turn: `answer` is the text of the last response, `usage`
+    is summed over both and `status` is the one of the last. Timer alarms and the BOOT button
+    are not turns.
+  - **Question text, time, card handling and privacy** are as in section 4.16 (input
+    transcription with `gpt-4o-mini-transcribe`, billed per audio minute; the question audio
+    is not saved; no card = no history, nothing else changes). The card is mounted before
+    Wi-Fi starts, and SNTP sets the time stamps.
+  - The recorder (`turn_record.c`) and `sd_log.c` are copies of the ones in
+    `voice_assistant_vision`, with the tool call support added to `turn_record.c`.
 - **Setup** is the same as in sections 4.9 and 4.16 (Wi-Fi in `main/wifi_credentials.h`, API
   key with `tools/provision.sh`, a PSRAM board with the SC2336 camera). The BOOT button stops
   the alarm.
@@ -1356,17 +1389,20 @@ then "What's the weather in Tokyo?" (no camera), then "Set a timer for ten secon
 In the log, a view question shows `<- function_call camera__look({})`, a
 `Picture cam_N is in the conversation` line and `camera__look -> ok`.
 
-**Host unit tests** (27, `camera_tool_call/test/run-tests.sh`, section 5): the tool list
+**Host unit tests** (73, `camera_tool_call/test/run-tests.sh`, section 5): the tool list
 (three tools, names, empty schema for tools without arguments), dispatch and error cases, the
 timer skill, and the camera skill with a fake camera (success, camera not running, failure,
-no camera at all, every call takes a new picture).
+no camera at all, every call takes a new picture), and the history recorder (46 tests, among
+them a tool call then the answer, two tool calls, a failing tool, barge-in during a tool call,
+no tool call, and truncation).
 
 Notes:
 
 - **What was tested.** On the test board (v1.6): view questions call the camera tool and are
-  answered from the new picture, other questions do not, and the timer works. Not tested: a
-  long conversation, several tool calls in one response, and a reply interrupted while a
-  picture is being taken.
+  answered from the new picture, other questions do not, and the timer works. Not tested
+  on the board: a long conversation, several tool calls in one response, a reply interrupted
+  while a picture is being taken, and the SD card history (added later; see the checklist in
+  issue #28).
 - **Latency.** A view question now needs one more round trip (tool call, picture, answer)
   than in section 4.16. The cost is saved for questions that are not about the view.
 
